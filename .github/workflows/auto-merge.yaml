@@ -16,8 +16,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_URL: ${{ github.event.pull_request.html_url }}
-      - name: 'Enable auto-merge (squash)'
-        run: 'gh pr merge "$PR_URL" --auto --squash'
+      - name: 'Enable auto-merge'
+        run: 'gh pr merge "$PR_URL" --auto --rebase'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_URL: ${{ github.event.pull_request.html_url }}

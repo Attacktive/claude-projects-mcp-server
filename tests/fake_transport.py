@@ -35,6 +35,8 @@ _FILE_ASSET = re.compile(r"^/api/(?P<organization>[^/]+)/files/(?P<file>[^/]+)/(
 _PROJECT_CHATS = re.compile(r"^/organizations/(?P<organization>[^/]+)/projects/(?P<project>[^/]+)/conversations_v2$")
 _CHAT = re.compile(r"^/organizations/(?P<organization>[^/]+)/chat_conversations/(?P<chat>[^/]+)$")
 _MOVE_CHATS = re.compile(r"^/organizations/(?P<organization>[^/]+)/chat_conversations/move_many$")
+# What the first message of a chat names as the one before it (observed 2026-12-24).
+_BEFORE_THE_FIRST_MESSAGE = "00000000-0000-4000-8000-000000000000"
 _SCHEDULED_TASKS = re.compile(r"^/organizations/(?P<organization>[^/]+)/cowork/scheduled_tasks$")
 _SCHEDULED_TASK = re.compile(r"^/organizations/(?P<organization>[^/]+)/cowork/scheduled_tasks/(?P<task>[^/]+)$")
 
@@ -174,8 +176,8 @@ class FakeClaudeProjectsApi:
 
 		return task_id
 
-	def add_chat(self, organization_uuid: str, name: str = "Chat", project_uuid: str | None = None, text: str = "hello") -> str:
-		"""Put a chat holding one message in the fake and hand back its uuid; without a project it is a chat outside any."""
+	def add_chat(self, organization_uuid: str, name: str = "Chat", project_uuid: str | None = None, texts: tuple[str, ...] = ("hello",)) -> str:
+		"""Put a chat with one message for each of `texts` in the fake and hand back its uuid; without a project it is a chat outside any."""
 		uuid = self._next_uuid()
 		self.chats[uuid] = {
 			"uuid": uuid,
@@ -183,9 +185,9 @@ class FakeClaudeProjectsApi:
 			"project_uuid": project_uuid,
 			"created_at": self._stamp(),
 			"updated_at": self._stamp(),
-			"current_leaf_message_uuid": f"{uuid}-message",
+			"current_leaf_message_uuid": f"{uuid}-message-{len(texts)}",
 			"_organization": organization_uuid,
-			"_text": text,
+			"_texts": texts,
 		}
 
 		return uuid
@@ -608,12 +610,17 @@ class FakeClaudeProjectsApi:
 
 	@staticmethod
 	def _chat_messages(chat: dict, with_content: bool) -> list[dict]:
-		"""The chat's one message, which carries its `content` blocks only when the read asked for them, as the real one does (observed 2026-12-24)."""
-		message: dict[str, Any] = {"uuid": chat["current_leaf_message_uuid"], "sender": "human", "text": chat["_text"], "truncated": False, "attachments": [], "files": []}
-		if with_content:
-			message["content"] = [{"type": "text", "text": chat["_text"]}]
+		"""The chat's messages, each naming the one before it and carrying its `content` blocks only when the read asked for them, as the real ones do (observed 2026-12-24)."""
+		messages, parent = [], _BEFORE_THE_FIRST_MESSAGE
+		for number, text in enumerate(chat["_texts"], start=1):
+			message: dict[str, Any] = {"uuid": f"{chat['uuid']}-message-{number}", "parent_message_uuid": parent, "sender": "human", "text": text, "truncated": False, "attachments": [], "files": []}
+			if with_content:
+				message["content"] = [{"type": "text", "text": text}]
 
-		return [message]
+			messages.append(message)
+			parent = message["uuid"]
+
+		return messages
 
 	@staticmethod
 	def _public_task(task: dict) -> dict:

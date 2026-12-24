@@ -82,7 +82,7 @@ class TestDeleteChat:
 		assert not (tmp_path / "trash").exists(), "a refusal must not leave a copy of the chat behind"
 
 	async def test_the_chat_is_saved_in_full_before_it_goes(self, api, server, tmp_path):
-		chat_id = api.add_chat(ORGANIZATION, "Plans", project_uuid=PROJECT, text="the only copy")
+		chat_id = api.add_chat(ORGANIZATION, "Plans", project_uuid=PROJECT, texts=("the only copy",))
 
 		result = await call(server, "delete_chat", chat_id=chat_id, confirm_name="Plans")
 
@@ -94,12 +94,24 @@ class TestDeleteChat:
 		assert saved.name.endswith(f"{chat_id} Plans.json")
 		assert json.loads(saved.read_text(encoding="utf-8"))["chat_messages"][0]["content"] == [{"type": "text", "text": "the only copy"}]
 
+	async def test_a_blank_does_not_confirm_an_untitled_chat(self, api, server, tmp_path):
+		"""A blank is also what comes from a caller that does not know the title, so the chat's id is asked for instead."""
+		chat_id = api.add_chat(ORGANIZATION, "", project_uuid=PROJECT)
+
+		with pytest.raises(ToolError) as exception_info:
+			await call(server, "delete_chat", chat_id=chat_id, confirm_name="")
+
+		assert chat_id in api.chats
+		assert "no title" in str(exception_info.value)
+		assert f"confirm_name={chat_id!r}" in str(exception_info.value)
+		assert not (tmp_path / "trash").exists(), "a refusal must not leave a copy of the chat behind"
+
 	@pytest.mark.parametrize("title", ["", "???", "Wait.", "Thinking...", "v3.5 etc.", "긴 제목 " * 40])
 	async def test_an_awkward_title_still_leaves_a_json_backup(self, api, server, title):
-		"""An untitled chat is confirmed by the empty title it has, and a backup is recognizable by its id whatever the title does to its name."""
+		"""A backup is recognizable by its id whatever the title does to its name."""
 		chat_id = api.add_chat(ORGANIZATION, title)
 
-		result = await call(server, "delete_chat", chat_id=chat_id, confirm_name=title)
+		result = await call(server, "delete_chat", chat_id=chat_id, confirm_name=title or chat_id)
 
 		saved = Path(result["backup_path"])
 		assert chat_id not in api.chats
@@ -109,7 +121,7 @@ class TestDeleteChat:
 
 	async def test_half_an_emoji_in_a_message_does_not_stop_the_backup(self, api, server):
 		"""Text cut in the middle of an emoji comes back as a lone surrogate, which UTF-8 cannot write, and a chat that cannot be saved can never be deleted."""
-		chat_id = api.add_chat(ORGANIZATION, "Plans", text="cut \ud83d")
+		chat_id = api.add_chat(ORGANIZATION, "Plans", texts=("cut \ud83d",))
 
 		result = await call(server, "delete_chat", chat_id=chat_id, confirm_name="Plans")
 

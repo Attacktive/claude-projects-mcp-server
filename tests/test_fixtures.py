@@ -264,7 +264,16 @@ class TestFakeMatchesReality:
 
 		assert set(chat) <= CHAT_FIELDS
 		assert keys_of(chat["chat_messages"]) <= CHAT_MESSAGE_FIELDS, "messages"
-		assert chat["current_leaf_message_uuid"] == chat["chat_messages"][-1]["uuid"], "both chats saved from the real API end on the message they name"
+
+	def test_a_chats_messages_are_linked_the_way_upstream_links_them(self, api):
+		"""Both chats saved from the real API on 2026-12-24 held a question and its answer, linked like this, and `delete_chat` trusts a copy only while the links hold."""
+		chat_id = api.add_chat("organization-1", texts=("question", "answer"))
+		chat = api.request("GET", f"/organizations/organization-1/chat_conversations/{chat_id}?rendering_mode=messages")
+		question, answer = chat["chat_messages"]
+
+		assert question["parent_message_uuid"] == "00000000-0000-4000-8000-000000000000"
+		assert answer["parent_message_uuid"] == question["uuid"]
+		assert chat["current_leaf_message_uuid"] == answer["uuid"]
 
 	def test_a_move_is_answered_the_way_upstream_answers_it(self, api):
 		chat_id = api.add_chat("organization-1")

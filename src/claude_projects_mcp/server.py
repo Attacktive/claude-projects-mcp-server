@@ -633,7 +633,7 @@ def _register_list_chats(server: MCPServer, client: ClaudeProjectsClient) -> Non
 
 def _register_move_chat(server: MCPServer, client: ClaudeProjectsClient) -> None:
 	@server.tool(
-		annotations=ToolAnnotations(destructive_hint=False),
+		annotations=ToolAnnotations(destructive_hint=True),
 		description="Move one of your own chats into another project in the same organization. `from_project_id` in the result is where to move it back to, or null for a chat that was outside any project, which only the web UI can take out again. Moving a chat resets when it was last used, so move several one at a time, least recently used first, to keep their order. Never move a chat into a new-version project, the kind with a coordinator and threads, unless the user accepts that it cannot be undone: this server cannot tell one from a classic project, so ask when in doubt. Relay any `warning` in the result to the user verbatim.",
 	)
 	def move_chat(chat_id: str, project_id: str) -> dict:
@@ -662,12 +662,16 @@ def _register_move_chat(server: MCPServer, client: ClaudeProjectsClient) -> None
 def _register_delete_chat(server: MCPServer, client: ClaudeProjectsClient, backups: BackupStore) -> None:
 	@server.tool(
 		annotations=ToolAnnotations(destructive_hint=True),
-		description="Delete one of your own chats for good. There is no undo, and a chat cannot be put back from its backup, so confirm_name must be set to the chat's exact current title. Its messages are saved as JSON in the local backup directory first, without any files attached to the chat; if that fails, nothing is deleted.",
+		description="Delete one of your own chats for good. There is no undo, and a chat cannot be put back from its backup, so confirm_name must be set to the chat's exact current title, or to its chat_id if it has no title. Its messages are saved as JSON in the local backup directory first, without any files attached to the chat; if that fails, nothing is deleted. Any cloud sessions Claude started in the chat are deleted with it, transcripts included, and a Cowork task continued in it may be too; neither is saved.",
 	)
 	def delete_chat(chat_id: str, confirm_name: str) -> dict:
 		with translated():
 			chat, exported = client.export_chat(chat_id)
-			if confirm_name != chat.name:
+			if not chat.name and confirm_name != chat.uuid:
+				# A blank would match the title, but it is also what comes from a caller that does not know the title.
+				raise ToolError(f"This chat has no title to confirm it by. To delete it pass its id, confirm_name={chat.uuid!r}, exactly. Nothing has been changed.")
+
+			if chat.name and confirm_name != chat.name:
 				raise ToolError(f"confirm_name does not match. To delete this chat pass confirm_name={chat.name!r} exactly. Nothing has been changed.")
 
 			backup_path = backups.save_bytes(chat.project_uuid or _NO_PROJECT, _chat_backup_name(chat), exported)

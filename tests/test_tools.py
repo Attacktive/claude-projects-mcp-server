@@ -90,7 +90,7 @@ class TestRegistration:
 		annotations = {tool.name: tool.annotations for tool in await server.list_tools()}
 
 		assert annotations["list_chats"].read_only_hint is True
-		assert annotations["move_chat"].destructive_hint is False, "a move is undone by another move"
+		assert annotations["move_chat"].destructive_hint is True, "a move into a new-version project, or out of no project, cannot be undone from here"
 		assert annotations["delete_chat"].destructive_hint is True
 
 	async def test_every_tool_that_can_warn_asks_for_the_warning_to_be_relayed(self, server):
@@ -100,6 +100,12 @@ class TestRegistration:
 
 		for name in can_warn:
 			assert "relay" in tools[name].description.lower(), name
+
+	async def test_deleting_a_chat_says_what_goes_with_it_and_is_not_saved(self, server):
+		"""The model has only the description to warn the user from, and what it leaves out reads as saved."""
+		descriptions = {tool.name: tool.description for tool in await server.list_tools()}
+
+		assert "cloud sessions" in descriptions["delete_chat"]
 
 	async def test_the_server_instructions_ask_for_warnings_to_be_relayed(self, server):
 		assert "warning" in server.instructions and "verbatim" in server.instructions

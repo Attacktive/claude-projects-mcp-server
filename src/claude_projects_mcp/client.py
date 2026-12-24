@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from .capacity import Verdict, admits, candidates, judge, line_of, refusal, tokens_of
-from .errors import AmbiguousDocError, ApiError, BackupError, ClaudeProjectsError, ConcurrentEditError, ConfigError, DocExistsError, KnowledgeFullError, NotFoundError, RateLimitedError, ScheduledTaskCronRequestError
+from .errors import AmbiguousDocError, ApiError, AuthExpiredError, BackupError, ClaudeProjectsError, ConcurrentEditError, ConfigError, DocExistsError, KnowledgeFullError, NotFoundError, RateLimitedError, ScheduledTaskCronRequestError
 from .identifiers import chat_project_id
 from .models import Chat, Document, KnowledgeStats, Organization, Project, ScheduledTask, UploadedFile
 from .transport import HttpMethod, Transport
@@ -35,6 +35,9 @@ _MAX_PAGES = 100
 
 # Without this a chat's messages come back without their `content` blocks (observed 2026-12-24).
 _CHAT_IN_FULL = "tree=True&rendering_mode=messages&render_all_tools=true"
+
+# What the first message of a chat names as the one before it (observed 2026-12-24).
+_BEFORE_THE_FIRST_MESSAGE = "00000000-0000-4000-8000-000000000000"
 
 _CHAT_ID_HELP = "A chat's id is the last part of its address, https://claude.ai/chat/<id>, and list_chats gives the ids of your own chats in a project."
 
@@ -645,6 +648,7 @@ class ClaudeProjectsClient:
 	def export_chat(self, chat_id: str) -> tuple[Chat, bytes]:
 		"""A chat, from whichever organization holds it, and everything the API says about it as JSON: the copy to keep before deleting it.
 
+		An organization that does not hold the chat answers 404 even when another of the account's does (observed 2026-12-24), so each is asked in turn.
 		Files attached to the chat are not downloaded.
 		"""
 		for organization in self.list_organizations():
@@ -666,7 +670,7 @@ class ClaudeProjectsClient:
 	def delete_chat(self, chat: Chat) -> None:
 		"""Delete a chat for good, raising unless it no longer opens afterward.
 
-		There is no undo, and no way to put a chat back from a copy; see the `delete_chat` tool, which saves one first and will not run without the chat's title typed back.
+		There is no undo, and no way to put a chat back from a copy; see the `delete_chat` tool, which saves one first and will not run without the chat's title typed back, or its id if it has none.
 
 		The web UI sends the whole chat along as the body of this request (captured 2026-12-24), but claude.ai deletes it without one just the same.
 		It answers `null` even for a chat that is already gone, so nothing here can tell that somebody else deleted it first.
@@ -1077,10 +1081,23 @@ def _is_whole(raw: dict) -> bool:
 		return False
 
 	last = raw.get("current_leaf_message_uuid")
-	if last is not None and last not in [message.get("uuid") for message in messages]:
-		return False
+	if not messages:
+		# A chat that was never written in says that it has no last message; one that does not say may have lost them all.
+		return "current_leaf_message_uuid" in raw and last is None
 
-	return all(_has_its_words(message) for message in messages)
+	return _has_no_gap(messages, last) and all(_has_its_words(message) for message in messages)
+
+
+def _has_no_gap(messages: list[dict], last: str | None) -> bool:
+	"""Whether every message that something in the chat names is there.
+
+	The chat names its last message and each message names the one before it, so a message that did not come is still named by what did.
+	The exception is the end of a thread that an edit or a retry replaced: nothing names that, so it can go missing unnoticed.
+	"""
+	uuids = {message.get("uuid") for message in messages}
+	parents = {message.get("parent_message_uuid") for message in messages}
+
+	return None not in uuids and last in uuids and parents <= uuids | {_BEFORE_THE_FIRST_MESSAGE}
 
 
 def _has_its_words(message: dict) -> bool:
@@ -1101,11 +1118,15 @@ def _whereabouts(chat: Chat) -> str:
 
 
 def _reason(reply: Any, failure: ClaudeProjectsError | None) -> str:
-	"""Why a write came to nothing, as far as claude.ai said.
+	"""Why a write to a chat came to nothing, as far as claude.ai said, for a caller that has read the chat again since.
 
 	A move is answered with `{moved, failed, failed_reasons}` (observed 2026-12-24).
 	No move has been refused yet, so what a refusal looks like in there is unknown, and it is quoted as it came.
 	"""
+	if isinstance(failure, AuthExpiredError):
+		# Its own message asks for a fresh session key, which would change nothing here.
+		return "claude.ai refused the request (HTTP 401 or 403). The session key still works, since it has just read the chat, so this account may not be allowed to do that."
+
 	if failure is not None:
 		return str(failure)
 

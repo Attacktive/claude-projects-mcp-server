@@ -4,12 +4,13 @@ A move and a delete are both judged by where the chat is afterward, because a re
 """
 
 import json
+import operator
 from collections.abc import Callable
 from typing import Any
 
 import pytest
 
-from claude_projects_mcp.errors import ApiError, BackupError, NotFoundError
+from claude_projects_mcp.errors import ApiError, AuthExpiredError, BackupError, NotFoundError
 
 from .conftest import ORGANIZATION, PROJECT
 
@@ -225,11 +226,23 @@ class TestMoving:
 		assert f"still in project {PROJECT}" in str(exception_info.value)
 		assert "this project is full" in str(exception_info.value)
 
+	def test_a_move_refused_the_way_an_expired_key_is_does_not_ask_for_a_fresh_key(self, api, client):
+		"""The key has just read the chat, so replacing it would change nothing."""
+		chat_id = api.add_chat(ORGANIZATION, project_uuid=PROJECT)
+		api.fail_once("POST", "/move_many$", AuthExpiredError("claude.ai rejected the session key (HTTP 403). Copy a fresh sessionKey cookie."))
+
+		with pytest.raises(ApiError) as exception_info:
+			client.move_chat(chat_id, ELSEWHERE)
+
+		assert f"still in project {PROJECT}" in str(exception_info.value)
+		assert "fresh" not in str(exception_info.value)
+		assert "may not be allowed" in str(exception_info.value)
+
 
 class TestExporting:
 	def test_an_export_carries_every_message_in_full(self, api, client):
 		"""The plain read drops the content blocks, so a backup made from it would be missing most of what was said."""
-		chat_id = api.add_chat(ORGANIZATION, "Plans", project_uuid=PROJECT, text="안녕")
+		chat_id = api.add_chat(ORGANIZATION, "Plans", project_uuid=PROJECT, texts=("안녕",))
 
 		chat, exported = client.export_chat(chat_id)
 
@@ -255,13 +268,50 @@ class TestExporting:
 		with pytest.raises(BackupError, match="incomplete"):
 			client.export_chat(chat_id)
 
-	def test_a_chat_that_comes_without_its_last_message_is_not_exported(self, api, client):
+	@pytest.mark.parametrize("texts", [("one", "two", "three"), ("one",)], ids=["and others left", "and none left"])
+	def test_a_chat_that_comes_without_its_last_message_is_not_exported(self, api, client, texts):
 		"""The chat names its last message, so a list that stops short of it, down to an empty one, gives itself away."""
-		chat_id = api.add_chat(ORGANIZATION)
+		chat_id = api.add_chat(ORGANIZATION, texts=texts)
 		alter_the_chat(api, lambda chat: chat["chat_messages"].pop())
 
 		with pytest.raises(BackupError, match="incomplete"):
 			client.export_chat(chat_id)
+
+	@pytest.mark.parametrize("missing", [slice(0, 1), slice(0, 4), slice(2, 4)], ids=["the first", "the first four", "two in the middle"])
+	def test_a_chat_with_a_gap_is_not_exported(self, api, client, missing):
+		"""Each message names the one before it, so one that did not come is still named by the next."""
+		chat_id = api.add_chat(ORGANIZATION, texts=("one", "two", "three", "four", "five", "six"))
+		alter_the_chat(api, lambda chat: operator.delitem(chat["chat_messages"], missing))
+
+		with pytest.raises(BackupError, match="incomplete"):
+			client.export_chat(chat_id)
+
+	@pytest.mark.parametrize("vanished", [["parent_message_uuid"], ["uuid", "parent_message_uuid", "current_leaf_message_uuid"]], ids=["one name", "every name"])
+	def test_a_chat_whose_gaps_would_not_show_is_not_exported(self, api, client, vanished):
+		"""A gap shows only through these names, so a change on claude.ai's side that takes them away must not pass for a chat without one."""
+		chat_id = api.add_chat(ORGANIZATION, texts=("one", "two"))
+
+		def take_the_names_away(chat):
+			for field in vanished:
+				for message in chat["chat_messages"]:
+					message.pop(field, None)
+
+			if "current_leaf_message_uuid" in vanished:
+				del chat["current_leaf_message_uuid"]
+
+		alter_the_chat(api, take_the_names_away)
+
+		with pytest.raises(BackupError, match="incomplete"):
+			client.export_chat(chat_id)
+
+	def test_two_messages_that_follow_the_same_one_are_not_a_gap(self, api, client):
+		"""An edit or a retry gives a chat a second way on from the same message, and such a chat must stay possible to delete."""
+		chat_id = api.add_chat(ORGANIZATION, texts=("question", "answer", "question, edited", "another answer"))
+		alter_the_chat(api, lambda chat: chat["chat_messages"][2].update(parent_message_uuid=chat["chat_messages"][0]["parent_message_uuid"]))
+
+		_, exported = client.export_chat(chat_id)
+
+		assert len(json.loads(exported)["chat_messages"]) == 4
 
 	@pytest.mark.parametrize("kind", ["files", "attachments"])
 	def test_a_message_that_is_only_a_file_is_exported(self, api, client, kind):
@@ -277,6 +327,19 @@ class TestExporting:
 		"""A field that vanished is a change on claude.ai's side, not a chat that was never written in."""
 		chat_id = api.add_chat(ORGANIZATION)
 		alter_the_chat(api, lambda chat: chat.update(chat_messages=None, current_leaf_message_uuid=None))
+
+		with pytest.raises(BackupError, match="incomplete"):
+			client.export_chat(chat_id)
+
+	def test_a_chat_that_comes_empty_without_saying_so_is_not_exported(self, api, client):
+		"""A chat that was never written in says that it has no last message; one that does not say may have lost them all."""
+		chat_id = api.add_chat(ORGANIZATION)
+
+		def lose_everything(chat):
+			chat["chat_messages"] = []
+			del chat["current_leaf_message_uuid"]
+
+		alter_the_chat(api, lose_everything)
 
 		with pytest.raises(BackupError, match="incomplete"):
 			client.export_chat(chat_id)

@@ -74,6 +74,8 @@ Chats (observed 2026-12-24), which the API calls conversations, are listed under
 - `/organizations/{organization}/chat_conversations/{uuid}` is one chat, with its messages and a plain `project_uuid`.
   On its own that address leaves out each message's `content` blocks; `?tree=True&rendering_mode=messages&render_all_tools=true` brings them, so that is what a backup is made from.
   The chat names its last message in `current_leaf_message_uuid`, and each message names the one before it in `parent_message_uuid`, where the first one has `00000000-0000-4000-8000-000000000000`, so a message that did not come is still named by what did.
+  A message marked `truncated` is a reply that hit Claude's length limit rather than one damaged on the way, and a reply that Claude declined to give, or that was stopped before it began, has an empty `content`, so `delete_chat` takes neither for a loss.
+  Both facts come from chats and notes that other people have published, not from this account.
   An organization that does not hold the chat answers 404 even when another of the account's organizations does, so `delete_chat` asks each in turn.
 - The web UI moves a chat with `POST /organizations/{organization}/chat_conversations/move_many`, carrying `{"conversation_uuids": ["<uuid>"], "project_uuid": "<uuid>"}`.
   Chats moved that way out of projects that another account owned arrived with every message unchanged; only `updated_at` was different, since it becomes the time of the move.
@@ -241,8 +243,8 @@ An upload with no downloadable original blocks the deletion too: an image offers
 So does an upload the files listing gives no size for, or a size of zero, since the size is the only check on what a backup brought down.
 
 `delete_chat` is guarded the same way, because a deleted chat cannot be put back, not even from its backup: nothing here can start a chat, let alone fill one with old messages.
-`confirm_name` must match the chat's current title exactly, or be its id if it has no title, and its messages are written to the backup directory as JSON first, in the folder of the project it was in; if that fails, or if any of the messages came back missing, empty, or cut short, the chat is left alone.
-The one loss that would go unnoticed is the end of a thread that an edit or a retry replaced, since nothing else in the chat names it.
+`confirm_name` must match the chat's current title exactly, or be its id if it has no title, and its messages are written to the backup directory as JSON first, in the folder of the project it was in; if that fails, or if any of the messages seem to be missing or to have lost their content, the chat is left alone.
+Not every loss would show: a thread that an edit or a retry replaced, or the end of one, can go missing unnoticed, and so can part of a message, such as a tool's result, since nothing says how much of it there should be.
 That copy leaves out any files attached to the chat.
 It leaves out what else is deleted along with the chat, too: Anthropic says that ["When a chat is deleted, the cloud sessions Claude started in it are deleted too, including their transcripts"](https://support.claude.com/en/articles/18342806-set-up-and-manage-the-new-unified-claude-experience-for-your-team-organization), and that a Cowork task continued in the chat can go the same way.
 The copy also stays on this machine until you remove it, which matters when what the chat says is the reason for deleting it.

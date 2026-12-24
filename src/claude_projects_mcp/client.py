@@ -39,6 +39,9 @@ _CHAT_IN_FULL = "tree=True&rendering_mode=messages&render_all_tools=true"
 # What the first message of a chat names as the one before it (observed 2026-12-24).
 _BEFORE_THE_FIRST_MESSAGE = "00000000-0000-4000-8000-000000000000"
 
+# How a reply ended that may have nothing in it, because it was over before it began (seen in chats and notes that others have published, 2026-12-24).
+_OVER_BEFORE_IT_BEGAN = frozenset({"refusal", "user_canceled"})
+
 _CHAT_ID_HELP = "A chat's id is the last part of its address, https://claude.ai/chat/<id>, and list_chats gives the ids of your own chats in a project."
 
 
@@ -660,7 +663,7 @@ class ClaudeProjectsClient:
 
 			chat = Chat.parse(raw, organization_uuid=organization.uuid)
 			if not _is_whole(raw):
-				raise BackupError(f"claude.ai sent chat {chat_id} with messages missing, empty, or cut short, so a copy of it would be incomplete. Delete it in the web UI if it should go.")
+				raise BackupError(f"claude.ai sent chat {chat_id} with messages that seem to be missing or to have lost their content, so a copy of it may be incomplete. Delete it in the web UI if it should go.")
 
 			# Half an emoji, left where text was cut in the middle of one, has no form in UTF-8; `backslashreplace` writes it as the JSON escape for itself.
 			return chat, json.dumps(raw, ensure_ascii=False, indent="\t").encode("utf-8", errors="backslashreplace")
@@ -1092,7 +1095,7 @@ def _has_no_gap(messages: list[dict], last: str | None) -> bool:
 	"""Whether every message that something in the chat names is there.
 
 	The chat names its last message and each message names the one before it, so a message that did not come is still named by what did.
-	The exception is the end of a thread that an edit or a retry replaced: nothing names that, so it can go missing unnoticed.
+	The exception is a thread that an edit or a retry replaced, or the end of one: nothing names that, so it can go missing unnoticed.
 	"""
 	uuids = {message.get("uuid") for message in messages}
 	parents = {message.get("parent_message_uuid") for message in messages}
@@ -1101,12 +1104,16 @@ def _has_no_gap(messages: list[dict], last: str | None) -> bool:
 
 
 def _has_its_words(message: dict) -> bool:
-	"""Whether a message came with its content; without any it is believed only next to a file, which can be sent without a word."""
+	"""Whether a message came with content, or has a reason to be without: a file can be sent without a word, and a reply can be over before it began.
+
+	Part of the content can go missing unnoticed, since nothing says how much there should be: even a tool call without a result is what a stopped reply leaves behind.
+	Nor is `truncated` a sign of that: it marks a reply that hit the length limit, and the copy holds all there ever was of it.
+	"""
 	content = message.get("content")
-	if not isinstance(content, list) or message.get("truncated"):
+	if not isinstance(content, list):
 		return False
 
-	return bool(content or message.get("files") or message.get("attachments"))
+	return bool(content or message.get("files") or message.get("attachments") or message.get("stop_reason") in _OVER_BEFORE_IT_BEGAN)
 
 
 def _whereabouts(chat: Chat) -> str:

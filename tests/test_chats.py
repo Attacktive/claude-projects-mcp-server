@@ -259,7 +259,7 @@ class TestExporting:
 		with pytest.raises(BackupError, match="incomplete"):
 			client.export_chat(chat_id)
 
-	@pytest.mark.parametrize("damage", [{"content": None}, {"content": []}, {"content": "hello"}, {"truncated": True}], ids=repr)
+	@pytest.mark.parametrize("damage", [{"content": None}, {"content": []}, {"content": "hello"}, {"content": [], "stop_reason": "end_turn"}, {"content": None, "stop_reason": "refusal"}], ids=repr)
 	def test_a_chat_with_a_message_missing_its_words_is_not_exported(self, api, client, damage):
 		"""The copy would look whole, and the chat is deleted on the strength of it."""
 		chat_id = api.add_chat(ORGANIZATION)
@@ -267,6 +267,25 @@ class TestExporting:
 
 		with pytest.raises(BackupError, match="incomplete"):
 			client.export_chat(chat_id)
+
+	def test_a_reply_that_hit_the_length_limit_is_exported(self, api, client):
+		"""`truncated` marks such a reply and says nothing of the copy, which holds all there ever was of it."""
+		chat_id = api.add_chat(ORGANIZATION, texts=("question", "a long answ"))
+		alter_the_chat(api, lambda chat: chat["chat_messages"][1].update(sender="assistant", stop_reason="max_tokens", truncated=True))
+
+		_, exported = client.export_chat(chat_id)
+
+		assert json.loads(exported)["chat_messages"][1]["truncated"] is True
+
+	@pytest.mark.parametrize("stop_reason", ["refusal", "user_canceled"])
+	def test_a_reply_that_was_over_before_it_began_is_exported(self, api, client, stop_reason):
+		"""There was nothing in such a reply to lose, and it must not make its chat impossible to delete."""
+		chat_id = api.add_chat(ORGANIZATION, texts=("question", "answer"))
+		alter_the_chat(api, lambda chat: chat["chat_messages"][1].update(sender="assistant", stop_reason=stop_reason, content=[]))
+
+		_, exported = client.export_chat(chat_id)
+
+		assert json.loads(exported)["chat_messages"][1]["content"] == []
 
 	@pytest.mark.parametrize("texts", [("one", "two", "three"), ("one",)], ids=["and others left", "and none left"])
 	def test_a_chat_that_comes_without_its_last_message_is_not_exported(self, api, client, texts):

@@ -266,7 +266,10 @@ class TestFakeMatchesReality:
 		assert keys_of(chat["chat_messages"]) <= CHAT_MESSAGE_FIELDS, "messages"
 
 	def test_a_chats_messages_are_linked_the_way_upstream_links_them(self, api):
-		"""Both chats saved from the real API on 2026-12-24 held a question and its answer, linked like this, and `delete_chat` trusts a copy only while the links hold."""
+		"""Both chats saved from the real API on 2026-12-24 held a question and its answer, linked like this, and `delete_chat` trusts a copy only while the links hold.
+
+		So were 180 of 182 chats that other people have published, edited ones and one of 408 messages included.
+		"""
 		chat_id = api.add_chat("organization-1", texts=("question", "answer"))
 		chat = api.request("GET", f"/organizations/organization-1/chat_conversations/{chat_id}?rendering_mode=messages")
 		question, answer = chat["chat_messages"]

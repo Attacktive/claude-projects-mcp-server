@@ -32,6 +32,20 @@ def _parse_list(raw: Any, kind: str, build) -> list:
 	return [build(item) for item in raw]
 
 
+def _open_page(raw: Any, kind: str) -> tuple[Any, bool]:
+	"""The rows of one page of a listing that comes in `{data, pagination}`, plus whether more remain.
+
+	That envelope is the whole reason for preferring such a listing to a bare array: an array cannot express the difference between "that is all of them" and "that is the first thirty", so a truncated answer would be indistinguishable from a complete one.
+	"""
+	if not isinstance(raw, dict):
+		raise ApiError(f"Expected a JSON object for a page of {kind}, got {type(raw).__name__}.", status=0)
+
+	rows = _require(raw, "data", f"{kind.capitalize()} page")
+	pagination = raw.get("pagination") or {}
+
+	return rows, bool(pagination.get("has_more"))
+
+
 def _count_or_none(value: Any) -> int | None:
 	"""A token, byte, or page count as a listing reports it, or None for anything that is not a whole number.
 
@@ -106,18 +120,10 @@ class Project:
 
 	@classmethod
 	def parse_page(cls, raw: Any, organization_uuid: str | None = None) -> tuple[list[Self], bool]:
-		"""One page of the projects listing, plus whether more remain.
+		"""One page of the projects listing, plus whether more remain."""
+		rows, has_more = _open_page(raw, "projects")
 
-		The listing wraps its rows in `{data, pagination}`.
-		That envelope is the whole reason for preferring it to the older bare-array endpoint: an array cannot express the difference between "that is all of them" and "that is the first thirty", so a truncated answer would be indistinguishable from a complete one.
-		"""
-		if not isinstance(raw, dict):
-			raise ApiError(f"Expected a JSON object for a page of projects, got {type(raw).__name__}.", status=0)
-
-		rows = _require(raw, "data", "Projects page")
-		pagination = raw.get("pagination") or {}
-
-		return cls.parse_list(rows, organization_uuid=organization_uuid), bool(pagination.get("has_more"))
+		return cls.parse_list(rows, organization_uuid=organization_uuid), has_more
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,6 +242,42 @@ class UploadedFile:
 	@classmethod
 	def parse_list(cls, raw: Any) -> list[Self]:
 		return _parse_list(raw, "uploaded files", cls.parse)
+
+
+@dataclass(frozen=True, slots=True)
+class Chat:
+	"""A claude.ai chat, which the API calls a conversation.
+
+	Observed 2026-12-24: unlike a scheduled task, a chat names its project by its plain uuid, both in a listing and when read alone.
+	"""
+
+	uuid: str
+	name: str
+	# Carried because a chat is read, moved, and deleted under its organization, and nothing in the chat itself says which one that is.
+	organization_uuid: str
+	project_uuid: str | None = None
+	created_at: str | None = None
+	# When the chat was last used, which a move resets.
+	updated_at: str | None = None
+
+	@classmethod
+	def parse(cls, raw: Any, organization_uuid: str) -> Self:
+		return cls(
+			uuid=_require(raw, "uuid", "Chat"),
+			# A title cut in the middle of an emoji ends in half of one, which has no form in UTF-8 and would break any result or file name it goes into, so a question mark takes its place.
+			name=(raw.get("name") or "").encode("utf-8", errors="replace").decode("utf-8"),
+			organization_uuid=organization_uuid,
+			project_uuid=raw.get("project_uuid"),
+			created_at=raw.get("created_at"),
+			updated_at=raw.get("updated_at"),
+		)
+
+	@classmethod
+	def parse_page(cls, raw: Any, organization_uuid: str) -> tuple[list[Self], bool]:
+		"""One page of a project's chats listing, plus whether more remain."""
+		rows, has_more = _open_page(raw, "chats")
+
+		return _parse_list(rows, "chats", lambda item: cls.parse(item, organization_uuid=organization_uuid)), has_more
 
 
 def _prompt_of(ccr: Any) -> str | None:

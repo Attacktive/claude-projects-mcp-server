@@ -1,0 +1,44 @@
+{
+	"data": [
+		{
+			"uuid": "<str>",
+			"name": "<redacted>",
+			"summary": "",
+			"model": "<str>",
+			"created_at": "<str>",
+			"updated_at": "<str>",
+			"settings": {},
+			"is_starred": false,
+			"is_archived": false,
+			"is_temporary": false,
+			"project_uuid": "<str>",
+			"session_id": null,
+			"workspace_session_id": "<str>",
+			"workspace_upgraded": true,
+			"is_multiplayer": false,
+			"misty_jelly": false,
+			"has_assistant_outputs": null,
+			"latest_assistant_output_kind": null,
+			"latest_assistant_output_at": null,
+			"needs_input": null,
+			"needs_input_kind": null,
+			"local_project_id": null,
+			"live_status": null,
+			"live_status_started_at": null,
+			"last_settled_at": "<str>",
+			"last_read_at": "<str>",
+			"platform": "CLAUDE_AI",
+			"is_wiggle_enabled": null,
+			"effective_thinking_mode": null,
+			"current_leaf_message_uuid": "<str>",
+			"user_uuid": null,
+			"moved_to_project": null
+		}
+	],
+	"pagination": {
+		"total": 1,
+		"limit": 2,
+		"offset": 0,
+		"has_more": false
+	}
+}

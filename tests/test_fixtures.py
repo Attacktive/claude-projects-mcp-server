@@ -10,6 +10,8 @@ The scheduled-task shapes were captured on 2026-08-08 by driving claude.ai in a 
 Both sets were scrubbed the same way; the scheduled-task ones also had a ~56 KB server-generated `custom_system_prompt` replaced, since nothing parses it and committing it would triple the fixture for no coverage.
 The files-listing rows were captured the browser way too: the two PDFs on 2026-09-18 and the image on 2026-09-26, from a throwaway project holding one PNG.
 The upload response was captured the same way on 2026-09-26, from adding a second PNG to that project.
+The chats page dates from 2026-12-24.
+Its row is the body the web UI sends when it deletes a chat, which is the whole row, with the `settings` block emptied since nothing parses it; `moved_to_project` was added because a read-only look at the real listing showed it, null on every row.
 
 Refreshing the shapes means writing a small probe again: `client.py` is the complete map of the endpoints and payloads it would need, and every leaf string must be replaced before saving, as above.
 
@@ -21,11 +23,54 @@ from pathlib import Path
 
 import pytest
 
-from claude_projects_mcp.models import Document, KnowledgeStats, Organization, Project, ScheduledTask, UploadedFile
+from claude_projects_mcp.models import Chat, Document, KnowledgeStats, Organization, Project, ScheduledTask, UploadedFile
 
 from .fake_transport import FakeClaudeProjectsApi
 
 FIXTURES = Path(__file__).parent / "fixtures"
+
+# What one chat and its messages carry when read alone, as a read-only look at the real API listed them on 2026-12-24.
+# It kept the field names and none of the values, so there is no capture to load.
+CHAT_FIELDS = {
+	"chat_messages",
+	"created_at",
+	"current_leaf_message_uuid",
+	"effective_thinking_mode",
+	"is_archived",
+	"is_multiplayer",
+	"is_starred",
+	"is_temporary",
+	"is_wiggle_enabled",
+	"misty_jelly",
+	"model",
+	"name",
+	"offers_allowed",
+	"platform",
+	"project_uuid",
+	"settings",
+	"summary",
+	"unavailable_actions",
+	"updated_at",
+	"uuid",
+	"workspace_upgraded",
+}
+CHAT_MESSAGE_FIELDS = {
+	"attachments",
+	"content",
+	"created_at",
+	"files",
+	"index",
+	"parent_message_uuid",
+	"sender",
+	"sync_sources",
+	"text",
+	"truncated",
+	"updated_at",
+	"uuid",
+}
+
+# What a move is answered with, as the first run of `move_chat` against the real API recorded it on 2026-12-24: the names and their types, but none of the values.
+MOVE_ANSWER = {"moved": list, "failed": list, "failed_reasons": dict}
 
 pytestmark = pytest.mark.skipif(
 	not FIXTURES.is_dir() or not any(FIXTURES.glob("*.json")),
@@ -108,6 +153,12 @@ class TestRealResponsesParse:
 
 	def test_scheduled_task_created(self):
 		assert ScheduledTask.parse_trigger(load("scheduled_task_created")).id
+
+	def test_chats_page(self):
+		chats, has_more = Chat.parse_page(load("conversations_v2"), organization_uuid="organization-1")
+
+		assert chats and all(chat.uuid and chat.project_uuid and chat.updated_at for chat in chats)
+		assert has_more is False, "the captured page was the last one"
 
 	def test_kb_stats(self):
 		stats = KnowledgeStats.parse(load("kb_stats"))
@@ -199,19 +250,43 @@ class TestFakeMatchesReality:
 		assert keys_of(created) <= keys_of(load("scheduled_task_created")), "envelope"
 		assert keys_of(created["trigger"]) <= keys_of(load("scheduled_task_created")["trigger"]), "trigger"
 
+	def test_listed_chat_fields_exist_upstream(self, api):
+		api.add_chat("organization-1", project_uuid="project-1")
+		page = api.request("GET", "/organizations/organization-1/projects/project-1/conversations_v2?limit=50&offset=0")
+
+		assert keys_of(page) <= keys_of(load("conversations_v2")), "envelope"
+		assert set(page["pagination"]) <= set(load("conversations_v2")["pagination"]), "pagination"
+		assert keys_of(page["data"]) <= keys_of(load("conversations_v2")["data"]), "rows"
+
+	def test_single_chat_fields_exist_upstream(self, api):
+		chat_id = api.add_chat("organization-1")
+		chat = api.request("GET", f"/organizations/organization-1/chat_conversations/{chat_id}?rendering_mode=messages")
+
+		assert set(chat) <= CHAT_FIELDS
+		assert keys_of(chat["chat_messages"]) <= CHAT_MESSAGE_FIELDS, "messages"
+		assert chat["current_leaf_message_uuid"] == chat["chat_messages"][-1]["uuid"], "both chats saved from the real API end on the message they name"
+
+	def test_a_move_is_answered_the_way_upstream_answers_it(self, api):
+		chat_id = api.add_chat("organization-1")
+		answer = api.request("POST", "/organizations/organization-1/chat_conversations/move_many", json_body={"conversation_uuids": [chat_id], "project_uuid": "project-1"})
+
+		assert {key: type(value) for key, value in answer.items()} == MOVE_ANSWER
+
 
 class TestObservedContract:
 	"""Facts the spike established, which the implementation relies on."""
 
 	def test_listings_are_bare_arrays_with_no_pagination_envelope(self):
-		"""Projects are the exception, and the only listing that can report truncation."""
+		"""Projects and chats are the exceptions, and the only listings that can report truncation."""
 		for name in ("organizations", "documents_list", "files_list"):
 			assert isinstance(load(name), list), f"{name} gained an envelope; models.py must handle it"
 
-	def test_the_projects_listing_is_paginated(self):
-		page = load("projects_v2")
+	@pytest.mark.parametrize("name", ["projects_v2", "conversations_v2"])
+	def test_the_projects_and_chats_listings_are_paginated(self, name):
+		page = load(name)
 
 		assert isinstance(page, dict) and isinstance(page["data"], list)
+		assert "has_more" in page["pagination"], "paging stops on this field"
 
 	def test_document_listings_carry_content(self):
 		"""If this ever fails, the fallback fetch in read_document and sync starts earning its keep."""
@@ -235,6 +310,7 @@ class TestObservedContract:
 		assert {"uuid", "file_uuid", "file_name", "size_bytes"} <= keys_of(load("files_list"))
 		assert {"document_asset"} <= keys_of(uploads_of_kind("document"))
 		assert {"uuid", "file_uuid", "file_name", "file_kind"} <= keys_of(load("upload_response"))
+		assert {"uuid", "name", "project_uuid", "updated_at"} <= keys_of(load("conversations_v2")["data"])
 
 	def test_an_upload_carries_no_token_count(self):
 		"""Why the knowledge-size shortfall cannot be attributed upload by upload: the listing knows pages and bytes, never tokens."""

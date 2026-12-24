@@ -45,7 +45,7 @@ class RateLimitedError(ClaudeProjectsError):
 
 
 class NotFoundError(ClaudeProjectsError):
-	"""The organization, project, document, or scheduled task does not exist (or is not visible to this account), or an upload offers no original to download."""
+	"""The organization, project, document, chat, or scheduled task does not exist (or is not visible to this account), or an upload offers no original to download."""
 
 
 class ApiError(ClaudeProjectsError):

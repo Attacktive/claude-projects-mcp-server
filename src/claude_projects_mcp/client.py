@@ -3,16 +3,17 @@
 This is the only module that knows the endpoint layout, which keeps the blast radius small if the undocumented API moves.
 """
 
+import json
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from .capacity import Verdict, admits, candidates, judge, line_of, refusal, tokens_of
 from .errors import AmbiguousDocError, ApiError, BackupError, ClaudeProjectsError, ConcurrentEditError, ConfigError, DocExistsError, KnowledgeFullError, NotFoundError, RateLimitedError, ScheduledTaskCronRequestError
 from .identifiers import chat_project_id
-from .models import Document, KnowledgeStats, Organization, Project, ScheduledTask, UploadedFile
+from .models import Chat, Document, KnowledgeStats, Organization, Project, ScheduledTask, UploadedFile
 from .transport import HttpMethod, Transport
 
 _UUID_LIKE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
@@ -24,9 +25,18 @@ _DEFAULT_RETRY_DELAY = 2.0
 _MAX_RETRY_DELAY = 30.0
 
 # The listing's own default is 30; a larger page means one request for any realistic account.
-# The page cap is a runaway guard, not an expected limit.
 _PROJECT_PAGE_SIZE = 100
-_MAX_PROJECT_PAGES = 100
+
+# The largest page of chats the API has been seen to accept (2026-12-24).
+_CHAT_PAGE_SIZE = 50
+
+# A runaway guard, not an expected limit.
+_MAX_PAGES = 100
+
+# Without this a chat's messages come back without their `content` blocks (observed 2026-12-24).
+_CHAT_IN_FULL = "tree=True&rendering_mode=messages&render_all_tools=true"
+
+_CHAT_ID_HELP = "A chat's id is the last part of its address, https://claude.ai/chat/<id>, and list_chats gives the ids of your own chats in a project."
 
 
 def looks_like_uuid(value: str) -> bool:
@@ -146,6 +156,20 @@ class ClaudeProjectsClient:
 
 				self._sleep(min(delay, _MAX_RETRY_DELAY))
 
+	def _pages[Row](self, path: str, page_size: int, parse: Callable[[Any], tuple[list[Row], bool]], listing: str) -> Iterator[list[Row]]:
+		"""Every page of a listing that comes in `{data, pagination}`, walked to the end."""
+		offset = 0
+		for _ in range(_MAX_PAGES):
+			page, has_more = parse(self._request("GET", f"{path}?limit={page_size}&offset={offset}"))
+			yield page
+			if not has_more or not page:
+				return
+
+			offset += len(page)
+
+		# Better to say so than to quietly return a prefix, which would read as "there is no such project" further up.
+		raise ApiError(f"The {listing} still reported more after {_MAX_PAGES} pages ({offset} rows). Refusing to keep paging.", status=0)
+
 	# ------------------------------------------------------------------- organizations
 
 	def list_organizations(self) -> list[Organization]:
@@ -215,23 +239,17 @@ class ClaudeProjectsClient:
 		Asking for all of them is the only answer that cannot make a project unreachable.
 		"""
 		projects: list[Project] = []
-		offset = 0
-		pages = 0
-		while True:
-			raw = self._request("GET", f"/organizations/{organization_id}/projects_v2?limit={_PROJECT_PAGE_SIZE}&offset={offset}")
-			page, has_more = Project.parse_page(raw, organization_uuid=organization_id)
+		for page in self._pages(
+			f"/organizations/{organization_id}/projects_v2",
+			_PROJECT_PAGE_SIZE,
+			lambda raw: Project.parse_page(raw, organization_uuid=organization_id),
+			f"projects listing for organization {organization_id}",
+		):
 			projects.extend(page)
 			for project in page:
 				self._project_organizations[project.uuid] = organization_id
 
-			if not has_more or not page:
-				return projects
-
-			offset += len(page)
-			pages += 1
-			if pages >= _MAX_PROJECT_PAGES:
-				# Better to say so than to quietly return a prefix, which would read as "this organization has no such project" further up.
-				raise ApiError(f"The projects listing for organization {organization_id} still reported more after {_MAX_PROJECT_PAGES} pages ({len(projects)} projects). Refusing to keep paging.", status=0)
+		return projects
 
 	def get_project(self, project_id: str) -> Project:
 		"""One project, with its instructions — which a listing does not carry."""
@@ -544,6 +562,123 @@ class ClaudeProjectsClient:
 			return False
 
 		return True
+
+	# ------------------------------------------------------------------ chats
+
+	def _chats_path(self, organization_id: str) -> str:
+		return f"/organizations/{organization_id}/chat_conversations"
+
+	def _chat_path(self, organization_id: str, chat_id: str) -> str:
+		"""Where one chat is read and deleted.
+
+		The id is checked here because it goes into the URL as it is: `../projects/<uuid>` would aim a chat's delete at a project.
+		"""
+		if not looks_like_uuid(chat_id):
+			raise NotFoundError(f"{chat_id!r} is not a chat id. {_CHAT_ID_HELP}")
+
+		return f"{self._chats_path(organization_id)}/{chat_id}"
+
+	def _chat_in(self, organization_id: str, chat_id: str) -> Chat | None:
+		"""The chat, or None when the organization holds no such chat that this account can see."""
+		path = self._chat_path(organization_id, chat_id)
+		try:
+			raw = self._request("GET", path)
+		except NotFoundError:
+			return None
+
+		return Chat.parse(raw, organization_uuid=organization_id)
+
+	def list_chats(self, project_id: str) -> list[Chat]:
+		"""The account's own chats in a project, most recently used first.
+
+		Nobody else's are listed: two accounts with chats in one shared project were each shown only their own (observed 2026-12-24).
+		"""
+		organization_id = self.resolve_organization_for_project(project_id)
+		pages = self._pages(
+			f"/organizations/{organization_id}/projects/{project_id}/conversations_v2",
+			_CHAT_PAGE_SIZE,
+			lambda raw: Chat.parse_page(raw, organization_uuid=organization_id),
+			f"chats listing for project {project_id}",
+		)
+
+		return sorted((chat for page in pages for chat in page), key=lambda chat: chat.updated_at or "", reverse=True)
+
+	def _attempt(self, method: HttpMethod, path: str, json_body: dict | None = None) -> tuple[Any, ClaudeProjectsError | None]:
+		"""Send a write and hand back its reply and its failure, if any, for callers that check what became of it before believing either.
+
+		A timeout can hide a write that landed, and a success can hide one that did not.
+		"""
+		try:
+			return self._request(method, path, json_body), None
+		except ClaudeProjectsError as exception:
+			return None, exception
+
+	def move_chat(self, chat_id: str, project_id: str) -> Chat:
+		"""Move a chat into a project, and return it as it was before, so that its `project_uuid` says where to move it back to.
+
+		The request is the web UI's own (captured 2026-12-24).
+		It is addressed to one organization, so the chat is looked for only in the project's.
+		A chat that is already there is left alone, since the request would reset when it was last used.
+		"""
+		organization_id = self.resolve_organization_for_project(project_id)
+		before = self._chat_in(organization_id, chat_id)
+		if before is None:
+			raise NotFoundError(f"No chat {chat_id!r} in the organization that holds project {project_id}. A move stays within one organization, and other people's chats cannot be reached from here. {_CHAT_ID_HELP}")
+
+		if before.project_uuid == project_id:
+			return before
+
+		reply, failure = self._attempt("POST", f"{self._chats_path(organization_id)}/move_many", {"conversation_uuids": [chat_id], "project_uuid": project_id})
+		try:
+			after = self._chat_in(organization_id, chat_id)
+		except ClaudeProjectsError as exception:
+			raise ApiError(f"Whether chat {chat_id} moved to project {project_id} is unknown, because it could not be read again. Before the move it was {_whereabouts(before)}. {exception}", status=0) from exception
+
+		if after is None:
+			raise ApiError(f"Chat {chat_id} can no longer be found after its move to project {project_id}. Before the move it was {_whereabouts(before)}.", status=0)
+
+		if after.project_uuid != project_id:
+			raise ApiError(f"Chat {chat_id} is still {_whereabouts(after)} after claude.ai was asked to move it to project {project_id}. {_reason(reply, failure)}", status=0) from failure
+
+		return before
+
+	def export_chat(self, chat_id: str) -> tuple[Chat, bytes]:
+		"""A chat, from whichever organization holds it, and everything the API says about it as JSON: the copy to keep before deleting it.
+
+		Files attached to the chat are not downloaded.
+		"""
+		for organization in self.list_organizations():
+			path = self._chat_path(organization.uuid, chat_id)
+			try:
+				raw = self._request("GET", f"{path}?{_CHAT_IN_FULL}")
+			except NotFoundError:
+				continue
+
+			chat = Chat.parse(raw, organization_uuid=organization.uuid)
+			if not _is_whole(raw):
+				raise BackupError(f"claude.ai sent chat {chat_id} with messages missing, empty, or cut short, so a copy of it would be incomplete. Delete it in the web UI if it should go.")
+
+			# Half an emoji, left where text was cut in the middle of one, has no form in UTF-8; `backslashreplace` writes it as the JSON escape for itself.
+			return chat, json.dumps(raw, ensure_ascii=False, indent="\t").encode("utf-8", errors="backslashreplace")
+
+		raise NotFoundError(f"No chat {chat_id!r} in any organization on this account. It may be deleted already, or be somebody else's. {_CHAT_ID_HELP}")
+
+	def delete_chat(self, chat: Chat) -> None:
+		"""Delete a chat for good, raising unless it no longer opens afterward.
+
+		There is no undo, and no way to put a chat back from a copy; see the `delete_chat` tool, which saves one first and will not run without the chat's title typed back.
+
+		The web UI sends the whole chat along as the body of this request (captured 2026-12-24), but claude.ai deletes it without one just the same.
+		It answers `null` even for a chat that is already gone, so nothing here can tell that somebody else deleted it first.
+		"""
+		reply, failure = self._attempt("DELETE", self._chat_path(chat.organization_uuid, chat.uuid))
+		try:
+			left = self._chat_in(chat.organization_uuid, chat.uuid)
+		except ClaudeProjectsError as exception:
+			raise ApiError(f"Whether chat {chat.uuid} was deleted is unknown, because it could not be looked up again. {exception}", status=0) from exception
+
+		if left is not None:
+			raise ApiError(f"Chat {chat.uuid} still opens after claude.ai was asked to delete it. {_reason(reply, failure)}", status=0) from failure
 
 	# -------------------------------------------------------- scheduled tasks
 
@@ -933,6 +1068,55 @@ class ClaudeProjectsClient:
 			failed_delete_uuids=failed,
 			backup_paths=backup_paths,
 		)
+
+
+def _is_whole(raw: dict) -> bool:
+	"""Whether a chat came with everything that was said in it, as far as its shape can tell."""
+	messages = raw.get("chat_messages")
+	if not isinstance(messages, list) or not all(isinstance(message, dict) for message in messages):
+		return False
+
+	last = raw.get("current_leaf_message_uuid")
+	if last is not None and last not in [message.get("uuid") for message in messages]:
+		return False
+
+	return all(_has_its_words(message) for message in messages)
+
+
+def _has_its_words(message: dict) -> bool:
+	"""Whether a message came with its content; without any it is believed only next to a file, which can be sent without a word."""
+	content = message.get("content")
+	if not isinstance(content, list) or message.get("truncated"):
+		return False
+
+	return bool(content or message.get("files") or message.get("attachments"))
+
+
+def _whereabouts(chat: Chat) -> str:
+	"""Where a chat is, in words an error can use."""
+	if chat.project_uuid is None:
+		return "outside any project"
+
+	return f"in project {chat.project_uuid}"
+
+
+def _reason(reply: Any, failure: ClaudeProjectsError | None) -> str:
+	"""Why a write came to nothing, as far as claude.ai said.
+
+	A move is answered with `{moved, failed, failed_reasons}` (observed 2026-12-24).
+	No move has been refused yet, so what a refusal looks like in there is unknown, and it is quoted as it came.
+	"""
+	if failure is not None:
+		return str(failure)
+
+	refusal = None
+	if isinstance(reply, dict):
+		refusal = reply.get("failed_reasons") or reply.get("failed")
+
+	if refusal:
+		return f"It answered that this failed: {refusal!r}."
+
+	return "It accepted the request all the same, so the web UI is the way to do this for now."
 
 
 def _delete_each(uuids: list[str], delete: Callable[[str], object]) -> tuple[list[str], list[str]]:

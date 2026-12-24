@@ -1,6 +1,7 @@
 # Claude Projects MCP Server
 
 An MCP server that gives Claude Code read and write access to Claude Cowork / claude.ai projects, the knowledge documents ("Context" files) inside them, and the scheduled tasks that run against them.
+It also lists, moves, and deletes your own chats in those projects.
 
 Cowork keeps a team's shared documents inside the web UI, where Claude Code cannot see them.
 This server closes that gap, so notes written in Cowork can be read, edited, and written back from the terminal — and the projects that hold them can be created, renamed, and retired without leaving the editor.
@@ -17,6 +18,7 @@ This server closes that gap, so notes written in Cowork can be read, edited, and
 
 All tools are implemented and covered by automated tests, and the read-and-write path for text documents, projects, and scheduled tasks has been verified against the real API — `tests/live/test_contract.py` round-trips a document through create, read, replace, and delete, a project through create, read, update, and delete, and a scheduled task through create, read, schedule, pause, and delete.
 Files uploaded through the web UI, such as PDFs, are listed, pulled, pushed, and backed up before a deletion; the listing and `pull_documents` have run against real PDFs, and adding and removing an upload against a real PNG, but the pre-delete backup of uploads has only run against the in-memory fake (see To do).
+The chat tools are the newest: all three have run against the real API, though not yet as part of that live suite (see To do).
 That live suite also checks the derived `chat_project_id` against what claude.ai really sends, which is the one thing the offline tests cannot prove: there, both sides of the comparison come from this repository's own encoder.
 
 What that established, and what the implementation now relies on:
@@ -66,6 +68,21 @@ Uploaded files (observed 2026-09-18) sit at `/organizations/{organization}/proje
   The live suite's first run that day had sent `DELETE .../docs/{file_uuid}` with a `{"docUuid": "<file_uuid>"}` body, as a capture from 2026-09-26 had shown, and claude.ai answered 404; which removal that capture was of is not known.
   What `delete_many` answers for a uuid the project no longer holds has not been seen, so a 404 from it counts as a failed delete rather than as one already done.
 
+Chats (observed 2026-12-24), which the API calls conversations, are listed under their project but read, moved, and deleted under their organization:
+
+- `/organizations/{organization}/projects/{uuid}/conversations_v2` lists a project's chats in the same `{data, pagination}` envelope as the projects, and only the account's own: two accounts with chats in one shared project were each shown none of the other's.
+- `/organizations/{organization}/chat_conversations/{uuid}` is one chat, with its messages and a plain `project_uuid`.
+  On its own that address leaves out each message's `content` blocks; `?tree=True&rendering_mode=messages&render_all_tools=true` brings them, so that is what a backup is made from.
+- The web UI moves a chat with `POST /organizations/{organization}/chat_conversations/move_many`, carrying `{"conversation_uuids": ["<uuid>"], "project_uuid": "<uuid>"}`.
+  Chats moved that way out of projects that another account owned arrived with every message unchanged; only `updated_at` was different, since it becomes the time of the move.
+  The answer is `{"moved": [...], "failed": [...], "failed_reasons": {...}}`, so a refusal can come inside an ordinary answer.
+  No move has been refused yet, so what `failed` and `failed_reasons` hold then is unknown, and `move_chat` quotes what it gets.
+  Each of those requests carried one chat, and `move_chat` sends one at a time too, so what becomes of a longer list when one of its chats cannot be moved is also unknown.
+- The web UI deletes a chat with a `DELETE` to that chat's address, sending the whole row along as the body.
+  Without the body it works just the same, so `delete_chat` sends none, like every other delete here.
+  The answer is `null`, and deleting the same chat again gets the same `null`, so the answer does not say whether there was a chat to delete.
+  `delete_chat` therefore looks the chat up again and counts it as deleted once that answers 404.
+
 Response shapes captured from the real API live in `tests/fixtures/` and are asserted against by `tests/test_fixtures.py`, which stops the in-memory fake drifting away from what claude.ai actually sends.
 
 ## To do
@@ -87,6 +104,9 @@ Response shapes captured from the real API live in `tests/fixtures/` and are ass
   The download path still treats an HTML body as a login page served in place of the file, which nothing observed contradicts.
 - Whether the files listing truncates is unknown.
   It is a bare array like the documents listing, so it cannot say "that is all of them", and `delete_project` now relies on it before an irreversible delete; a project with many uploads is the case to check.
+- The live suite's chat test has not been run yet.
+  All three chat tools have run against the real API outside that suite, but moving a chat back where it came from, and moving one that was outside any project, have not been tried.
+  Nothing here can start a chat, so the test needs one to work on: start a chat in any project, title it `__claude_projects_mcp_contract_test_chat__`, and run the live suite, which moves the chat to a throwaway project and back and then deletes it.
 
 ## Setup
 
@@ -143,6 +163,9 @@ Run this way, the server finds the `.env` sitting next to the project by itself;
 | `delete_document` | Remove a document (always backed up first) |
 | `pull_documents` | Copy a project's documents and uploaded files into a local folder |
 | `push_documents` | Send a local folder's files into a project (gated by knowledge capacity): PDF, PNG, JPEG, GIF, and WebP files as uploads, everything else as text documents |
+| `list_chats` | Your own chats in a project, most recently used first |
+| `move_chat` | Move one of your chats to another project in the same organization |
+| `delete_chat` | Delete one of your chats for good; its messages are saved locally first (see Safety) |
 | `list_scheduled_tasks` | Scheduled tasks, for one project or the whole account |
 | `get_scheduled_task` | One task, including the prompt it will send |
 | `create_scheduled_task` | Schedule a prompt against a project, or leave it manual-only |
@@ -150,6 +173,7 @@ Run this way, the server finds the `.env` sitting next to the project by itself;
 | `delete_scheduled_task` | Remove a task (**not** backed up first — see Safety) |
 
 Every tool that acts on a project takes an explicit `project_id`; only `list_projects` and `create_project` are account-wide.
+A chat is addressed by its own `chat_id`, which `list_chats` gives and which is also the last part of its URL, `https://claude.ai/chat/<this-part>`; the `project_id` that `move_chat` takes is where the chat goes.
 Scheduled tasks are addressed by their own `task_id` once they exist, so only `create_scheduled_task` names a project; on `list_scheduled_tasks` a `project_id` narrows the listing and omitting it widens the search to the account.
 An `organization_id` narrows `list_projects`, and `list_scheduled_tasks` without a `project_id`, to one organization; `create_project` needs one on an account in several organizations, and its error names them.
 Start with `list_projects` to find the uuid, or take it from the URL: `https://claude.ai/cowork/project/<this-part>`.
@@ -213,6 +237,19 @@ The tool copies every text document and every uploaded file to the backup direct
 If that copy fails for any of them, or the files listing itself cannot be fetched, the project is left standing.
 An upload with no downloadable original blocks the deletion too: an image offers only a preview, which is a rendition rather than the file, so remove it in the web UI first or delete the project there.
 So does an upload the files listing gives no size for, or a size of zero, since the size is the only check on what a backup brought down.
+
+`delete_chat` is just as awkward, because a deleted chat cannot be put back, not even from its backup: nothing here can start a chat, let alone fill one with old messages.
+`confirm_name` must match the chat's current title exactly, and its messages are written to the backup directory as JSON first, in the folder of the project it was in; if that fails, or if any of the messages came back missing, empty, or cut short, the chat is left alone.
+That copy leaves out any files attached to the chat.
+It also stays on this machine until you remove it, which matters when what the chat says is the reason for deleting it.
+
+`move_chat` reads the chat again after moving it and reports success only if it arrived, and its result names the project the chat came from, so one move undoes another.
+What that does not bring back is when the chat was last used, which every move resets.
+There are two exceptions:
+
+- A chat that was outside any project has none to go back to, and only the web UI can take it out again, so the result warns about it.
+- In a project of the new version, the kind with a coordinator and threads, Anthropic says ["Moving a chat can't be undone"](https://claude.com/changelog/move-chats-into-projects).
+  This server cannot recognize such a project yet ([#115](https://github.com/Attacktive/claude-projects-mcp-server/issues/115)), so the tool tells the model to ask you first rather than refusing.
 
 **The backup directory is not an undo feature.**
 It captures only what *this tool* overwrites, it lives on one machine, and it knows nothing about edits made by teammates in the web UI.

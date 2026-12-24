@@ -25,7 +25,7 @@ def server(settings: Settings, client: ClaudeProjectsClient) -> MCPServer:
 
 
 class TestRegistration:
-	async def test_exposes_exactly_the_seventeen_tools(self, server):
+	async def test_exposes_exactly_the_twenty_tools(self, server):
 		tools = await server.list_tools()
 
 		assert {tool.name for tool in tools} == {
@@ -41,6 +41,9 @@ class TestRegistration:
 			"delete_document",
 			"pull_documents",
 			"push_documents",
+			"list_chats",
+			"move_chat",
+			"delete_chat",
 			"list_scheduled_tasks",
 			"get_scheduled_task",
 			"create_scheduled_task",
@@ -55,9 +58,10 @@ class TestRegistration:
 	async def test_every_tool_that_needs_a_project_demands_one(self, server):
 		"""There is no default project, so nothing can act on the wrong one by omission.
 
+		A chat is addressed by its own id, so deleting one names no project, while the project that moving one demands is where it goes.
 		Scheduled tasks are addressed by their own id once they exist, so most of those tools never name a project at all; `list_scheduled_tasks` is the one place a project is optional, because leaving it out widens the search rather than picking a project on the caller's behalf.
 		"""
-		account_wide = {"list_projects", "create_project", "get_scheduled_task", "update_scheduled_task", "delete_scheduled_task"}
+		account_wide = {"list_projects", "create_project", "delete_chat", "get_scheduled_task", "update_scheduled_task", "delete_scheduled_task"}
 		project_is_a_filter = {"list_scheduled_tasks"}
 
 		for tool in await server.list_tools():
@@ -82,9 +86,16 @@ class TestRegistration:
 		rename_annotations = tools["rename_document"].annotations
 		assert rename_annotations is not None and rename_annotations.destructive_hint is False, "the destructive path is opt-in and backed up, like write_document's"
 
+	async def test_the_chat_tools_are_annotated_by_what_they_do(self, server):
+		annotations = {tool.name: tool.annotations for tool in await server.list_tools()}
+
+		assert annotations["list_chats"].read_only_hint is True
+		assert annotations["move_chat"].destructive_hint is False, "a move is undone by another move"
+		assert annotations["delete_chat"].destructive_hint is True
+
 	async def test_every_tool_that_can_warn_asks_for_the_warning_to_be_relayed(self, server):
 		"""The model is the only reader a tool result is guaranteed to have, so the description has to say what to do with a warning."""
-		can_warn = {"delete_project", "delete_document", "list_documents", "read_document", "write_document", "rename_document", "push_documents", "list_scheduled_tasks", "create_scheduled_task", "update_scheduled_task", "delete_scheduled_task"}
+		can_warn = {"delete_project", "delete_document", "list_documents", "read_document", "write_document", "rename_document", "push_documents", "move_chat", "list_scheduled_tasks", "create_scheduled_task", "update_scheduled_task", "delete_scheduled_task"}
 		tools = {tool.name: tool for tool in await server.list_tools()}
 
 		for name in can_warn:

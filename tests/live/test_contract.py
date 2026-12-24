@@ -5,8 +5,10 @@ On an account in more than one organization, CLAUDE_PROJECTS_LIVE_ORGANIZATION_I
 Run it by hand when something breaks: it is the fastest way to tell "claude.ai changed" apart from "we have a bug", because it exercises the real endpoints end to end and nothing else in the suite touches the network.
 
 The document, project, and upload it creates have unmistakable names and are deleted in finally blocks, so a failure mid-test leaves at most one obvious stray behind.
+The one thing it deletes without having created it is a chat titled `__claude_projects_mcp_contract_test_chat__`, if a project holds one.
 """
 
+import json
 import os
 import struct
 import zlib
@@ -17,7 +19,7 @@ import pytest
 from claude_projects_mcp.client import ClaudeProjectsClient, OutgoingFile
 from claude_projects_mcp.config import Settings, load_env_file
 from claude_projects_mcp.errors import ConfigError, NotFoundError
-from claude_projects_mcp.models import Project, UploadedFile
+from claude_projects_mcp.models import Chat, Project, UploadedFile
 from claude_projects_mcp.transport import CurlCffiTransport
 
 pytestmark = pytest.mark.live
@@ -27,6 +29,8 @@ CONTRACT_PROJECT = "__claude_projects_mcp_contract_test_project__"
 DOCUMENT_HOST_PROJECT = "__claude_projects_mcp_contract_test_docs__"
 CONTRACT_TASK = "__claude_projects_mcp_contract_test_task__"
 CONTRACT_UPLOAD = "__claude_projects_mcp_contract_test__.png"
+CONTRACT_CHAT = "__claude_projects_mcp_contract_test_chat__"
+CHAT_HOST_PROJECT = "__claude_projects_mcp_contract_test_chats__"
 
 LIVE_ORGANIZATION_VARIABLE = "CLAUDE_PROJECTS_LIVE_ORGANIZATION_ID"
 
@@ -313,6 +317,50 @@ def test_an_upload_round_trips(client, project):
 	finally:
 		if created is not None:
 			client.delete_uploaded_file(project, created)
+
+
+@skip_unless_live
+def test_a_chat_moves_there_and_back_and_is_deleted(client, organization_id):
+	"""Move a chat the way the web UI does (captured 2026-12-24), move it back, then delete it for good.
+
+	Nothing here can start a chat, so this takes one titled CONTRACT_CHAT, which nobody would give a chat they want to keep.
+	Skipped when no project holds one: start a chat in a project, give it that title, and run this again.
+	"""
+	chat = _contract_chat(client, organization_id)
+	if chat is None:
+		pytest.skip(f"no project holds a chat titled {CONTRACT_CHAT!r}")
+
+	host = _create_private_project(client, chat.organization_uuid, CHAT_HOST_PROJECT).uuid
+	try:
+		assert client.move_chat(chat.uuid, host).project_uuid == chat.project_uuid
+		assert [moved.uuid for moved in client.list_chats(host)] == [chat.uuid]
+		assert chat.uuid not in {left.uuid for left in client.list_chats(chat.project_uuid)}
+
+		assert client.move_chat(chat.uuid, chat.project_uuid).project_uuid == host, "a move must be undone by another"
+		assert client.list_chats(host) == []
+
+		found, exported = client.export_chat(chat.uuid)
+		messages = json.loads(exported)["chat_messages"]
+		assert found.name == CONTRACT_CHAT
+		assert messages and all(message.get("content") for message in messages), "a backup without the content blocks is missing most of what was said"
+
+		client.delete_chat(found)
+		with pytest.raises(NotFoundError):
+			client.export_chat(chat.uuid)
+	finally:
+		# Deleting a project takes its chats with it, so a chat that a failed move left in this one keeps it standing.
+		if not client.list_chats(host):
+			client.delete_project(host)
+
+
+def _contract_chat(client: ClaudeProjectsClient, organization_id: str | None) -> Chat | None:
+	"""The chat this suite may move and delete, whichever project holds it."""
+	for candidate in client.list_projects(organization_id):
+		for chat in client.list_chats(candidate.uuid):
+			if chat.name == CONTRACT_CHAT:
+				return chat
+
+	return None
 
 
 def _create_private_project(client: ClaudeProjectsClient, organization_id: str | None, name: str) -> Project:

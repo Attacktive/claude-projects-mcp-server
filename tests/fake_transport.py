@@ -31,6 +31,10 @@ _UPLOAD = re.compile(r"^/organizations/(?P<organization>[^/]+)/projects/(?P<proj
 _DELETE_UPLOADS = re.compile(r"^/organizations/(?P<organization>[^/]+)/projects/(?P<project>[^/]+)/files/delete_many$")
 # The download URL the files listing hands out (observed 2026-09-18): host-relative, outside the project path, and starting with the `/api` that the base URL already ends with.
 _FILE_ASSET = re.compile(r"^/api/(?P<organization>[^/]+)/files/(?P<file>[^/]+)/(?P<variant>[^/]+)$")
+# The API calls a chat a conversation. A project's are listed under the project, and each one is read, moved, and deleted under its organization (observed 2026-12-24).
+_PROJECT_CHATS = re.compile(r"^/organizations/(?P<organization>[^/]+)/projects/(?P<project>[^/]+)/conversations_v2$")
+_CHAT = re.compile(r"^/organizations/(?P<organization>[^/]+)/chat_conversations/(?P<chat>[^/]+)$")
+_MOVE_CHATS = re.compile(r"^/organizations/(?P<organization>[^/]+)/chat_conversations/move_many$")
 _SCHEDULED_TASKS = re.compile(r"^/organizations/(?P<organization>[^/]+)/cowork/scheduled_tasks$")
 _SCHEDULED_TASK = re.compile(r"^/organizations/(?P<organization>[^/]+)/cowork/scheduled_tasks/(?P<task>[^/]+)$")
 
@@ -60,6 +64,7 @@ class FakeClaudeProjectsApi:
 		# Knowledge the API counts toward a project that no listing shows: the shape of the gap the real API presented on 2026-09-18, before the files endpoint was known.
 		self.unlisted_knowledge: dict[str, int] = {}
 		self.scheduled_tasks: dict[str, dict] = {}
+		self.chats: dict[str, dict] = {}
 		self.log: list[tuple[str, str]] = []
 		# The JSON body of each logged request, or None for one without, in the same order as `log`.
 		self.bodies: list[Any] = []
@@ -168,6 +173,22 @@ class FakeClaudeProjectsApi:
 		}
 
 		return task_id
+
+	def add_chat(self, organization_uuid: str, name: str = "Chat", project_uuid: str | None = None, text: str = "hello") -> str:
+		"""Put a chat holding one message in the fake and hand back its uuid; without a project it is a chat outside any."""
+		uuid = self._next_uuid()
+		self.chats[uuid] = {
+			"uuid": uuid,
+			"name": name,
+			"project_uuid": project_uuid,
+			"created_at": self._stamp(),
+			"updated_at": self._stamp(),
+			"current_leaf_message_uuid": f"{uuid}-message",
+			"_organization": organization_uuid,
+			"_text": text,
+		}
+
+		return uuid
 
 	def fail_once(self, method: str, path_pattern: str, exception: Exception) -> None:
 		"""Make the next matching request raise, then behave normally again."""
@@ -289,6 +310,18 @@ class FakeClaudeProjectsApi:
 			self._find_project(match["project"])
 			return [self._public_upload(upload, match["organization"]) for upload in self.uploads.get(match["project"], [])]
 
+		match = _PROJECT_CHATS.match(path)
+		if match:
+			self._find_project(match["project"])
+
+			return self._page([self._public_chat(chat) for chat in self.chats.values() if chat["project_uuid"] == match["project"]], parameters)
+
+		match = _CHAT.match(path)
+		if match:
+			chat = self._find_chat(match["organization"], match["chat"])
+
+			return {**self._public_chat(chat), "chat_messages": self._chat_messages(chat, with_content=parameters.get("rendering_mode") == "messages")}
+
 		match = _KNOWLEDGE_STATS.match(path)
 		if match:
 			project = self._find_project(match["project"])
@@ -334,6 +367,10 @@ class FakeClaudeProjectsApi:
 		match = _DELETE_UPLOADS.match(path)
 		if match:
 			return self._delete_uploads(match["project"], body)
+
+		match = _MOVE_CHATS.match(path)
+		if match:
+			return self._move_chats(match["organization"], body)
 
 		match = _DOCUMENTS.match(path)
 		if not match:
@@ -402,6 +439,15 @@ class FakeClaudeProjectsApi:
 			self.uploads.pop(project["uuid"], None)
 			return None
 
+		match = _CHAT.match(path)
+		if match:
+			# The real API answers `null` whether or not there was a chat left to delete (observed 2026-12-24).
+			chat = self.chats.get(match["chat"])
+			if chat is not None and chat["_organization"] == match["organization"]:
+				del self.chats[chat["uuid"]]
+
+			return None
+
 		match = _DOCUMENT.match(path)
 		if not match:
 			raise ApiError(f"FakeClaudeProjectsApi has no route for DELETE {path}", status=404)
@@ -430,9 +476,30 @@ class FakeClaudeProjectsApi:
 
 		return None
 
+	def _move_chats(self, organization_uuid: str, body: dict) -> dict:
+		"""Move chats the way the web UI does (captured 2026-12-24), resetting when each was last used, as every real move did.
+
+		The names and types in the answer are the real ones, but what `moved` holds was not recorded, and neither was what becomes of a chat that cannot be moved.
+		"""
+		uuids = body.get("conversation_uuids")
+		if not isinstance(uuids, list) or not uuids or set(body) != {"conversation_uuids", "project_uuid"}:
+			raise ApiError(f"move_many must carry a list of uuids and a project as {{'conversation_uuids': [...], 'project_uuid': '...'}}, as the web UI does, got {body!r}", status=400)
+
+		self._find_project(body["project_uuid"])
+		for chat in [self._find_chat(organization_uuid, uuid) for uuid in uuids]:
+			chat["project_uuid"] = body["project_uuid"]
+			chat["updated_at"] = self._stamp()
+
+		return {"moved": uuids, "failed": [], "failed_reasons": {}}
+
 	def _projects_page(self, organization_uuid: str, parameters: dict[str, str]) -> dict:
-		"""The paginated listing, envelope and all."""
 		rows = [self._public_project(project, with_instructions=False) for project in self.projects.values() if project["_organization"] == organization_uuid]
+
+		return self._page(rows, parameters)
+
+	@staticmethod
+	def _page(rows: list[dict], parameters: dict[str, str]) -> dict:
+		"""One page of a paginated listing, envelope and all."""
 		limit = int(parameters.get("limit", 30))
 		offset = int(parameters.get("offset", 0))
 		window = rows[offset : offset + limit]
@@ -504,6 +571,13 @@ class FakeClaudeProjectsApi:
 
 		return self.scheduled_tasks[task_id]
 
+	def _find_chat(self, organization_uuid: str, chat_uuid: str) -> dict:
+		chat = self.chats.get(chat_uuid)
+		if chat is None or chat["_organization"] != organization_uuid:
+			raise NotFoundError(f"No chat {chat_uuid} in organization {organization_uuid}")
+
+		return chat
+
 	def _find_upload(self, project_uuid: str, upload_uuid: str) -> dict | None:
 		for upload in self.uploads.get(project_uuid, []):
 			if upload["uuid"] == upload_uuid:
@@ -527,6 +601,19 @@ class FakeClaudeProjectsApi:
 			public.pop("prompt_template", None)
 
 		return public
+
+	@staticmethod
+	def _public_chat(chat: dict) -> dict:
+		return {key: value for key, value in chat.items() if not key.startswith("_")}
+
+	@staticmethod
+	def _chat_messages(chat: dict, with_content: bool) -> list[dict]:
+		"""The chat's one message, which carries its `content` blocks only when the read asked for them, as the real one does (observed 2026-12-24)."""
+		message: dict[str, Any] = {"uuid": chat["current_leaf_message_uuid"], "sender": "human", "text": chat["_text"], "truncated": False, "attachments": [], "files": []}
+		if with_content:
+			message["content"] = [{"type": "text", "text": chat["_text"]}]
+
+		return [message]
 
 	@staticmethod
 	def _public_task(task: dict) -> dict:

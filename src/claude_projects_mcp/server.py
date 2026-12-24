@@ -1,4 +1,4 @@
-"""The MCP surface over claude.ai / Claude Cowork projects, their documents, and their scheduled tasks.
+"""The MCP surface over claude.ai / Claude Cowork projects, their documents, their chats, and their scheduled tasks.
 
 `build_server` is the injection seam.
 It knows nothing about how it will be served, so adding a Streamable HTTP entrypoint later is a new `main`, not a refactor.
@@ -18,7 +18,8 @@ from .backup import BackupStore
 from .client import ClaudeProjectsClient, ReplaceResult, looks_like_uuid
 from .config import Settings
 from .errors import BackupError, ClaudeProjectsError
-from .models import Document, KnowledgeStats, Project, UploadedFile
+from .filenames import sanitize
+from .models import Chat, Document, KnowledgeStats, Project, UploadedFile
 from .results import with_warning
 from .scheduled import register as register_scheduled_tools
 from .sync import FileResult, PushOptions, pull, push, summarize
@@ -40,12 +41,17 @@ A project's knowledge has two lines, both reported by list_documents: a search t
 The API enforces neither, so write_document and push_documents do: a write that would grow the project past a line is undone and refused, naming the documents most worth compacting and the largest uploads, which only the web UI can delete outright.
 allow_search_mode=true accepts the threshold; nothing accepts the maximum.
 
+A project's chats belong to whoever started them, and only this account's own can be reached: list_chats lists them, move_chat moves one to another project in the same organization, and delete_chat deletes one for good, saving its messages locally first.
+
 Scheduled tasks run prompts against a project on a cron schedule.
 Those schedules are in UTC, not local time, and pausing a task with enabled=false is nearly always better than deleting it.
 Nothing here can start a run: setting the schedule is the whole job.
 
 A result that carries a `warning` key is saying something the user needs to hear — a duplicate name, a leftover copy, a file name with no extension.
 The key is only present when there is something to say; relay it to the user verbatim rather than summarizing past it."""
+
+# The backup folder for a chat outside any project; the others are named after the project.
+_NO_PROJECT = "no-project"
 
 
 def _version() -> str:
@@ -91,6 +97,10 @@ def _assemble(settings: Settings, client: ClaudeProjectsClient) -> MCPServer:
 
 	_register_pull_documents(server, client)
 	_register_push_documents(server, client, backups)
+
+	_register_list_chats(server, client)
+	_register_move_chat(server, client)
+	_register_delete_chat(server, client, backups)
 
 	register_scheduled_tools(server, client)
 
@@ -596,6 +606,92 @@ def _register_push_documents(server: MCPServer, client: ClaudeProjectsClient, ba
 			},
 			_push_warning(results),
 		)
+
+
+def _register_list_chats(server: MCPServer, client: ClaudeProjectsClient) -> None:
+	@server.tool(
+		annotations=ToolAnnotations(read_only_hint=True),
+		description="List your own chats in a project, most recently used first, with the chat_id that move_chat and delete_chat take. Other people's chats are never listed, so an empty list does not mean that nobody has chatted in the project.",
+	)
+	def list_chats(project_id: str) -> dict:
+		with translated():
+			chats = client.list_chats(project_id)
+
+		return {
+			"project_id": project_id,
+			"chats": [
+				{
+					"chat_id": chat.uuid,
+					"name": chat.name,
+					"created_at": chat.created_at,
+					"updated_at": chat.updated_at,
+				}
+				for chat in chats
+			],
+		}
+
+
+def _register_move_chat(server: MCPServer, client: ClaudeProjectsClient) -> None:
+	@server.tool(
+		annotations=ToolAnnotations(destructive_hint=False),
+		description="Move one of your own chats into another project in the same organization. `from_project_id` in the result is where to move it back to, or null for a chat that was outside any project, which only the web UI can take out again. Moving a chat resets when it was last used, so move several one at a time, least recently used first, to keep their order. Never move a chat into a new-version project, the kind with a coordinator and threads, unless the user accepts that it cannot be undone: this server cannot tell one from a classic project, so ask when in doubt. Relay any `warning` in the result to the user verbatim.",
+	)
+	def move_chat(chat_id: str, project_id: str) -> dict:
+		with translated():
+			before = client.move_chat(chat_id, project_id)
+
+		moved = before.project_uuid != project_id
+		warning = None
+		if not moved:
+			warning = f"Chat {before.name!r} ({before.uuid}) is already in this project, so nothing was moved."
+		elif before.project_uuid is None:
+			warning = f"Chat {before.name!r} ({before.uuid}) was outside any project, and move_chat cannot take it back out of this one. The web UI can, from the chat's menu."
+
+		return with_warning(
+			{
+				"chat_id": before.uuid,
+				"name": before.name,
+				"moved": moved,
+				"from_project_id": before.project_uuid,
+				"project_id": project_id,
+			},
+			warning,
+		)
+
+
+def _register_delete_chat(server: MCPServer, client: ClaudeProjectsClient, backups: BackupStore) -> None:
+	@server.tool(
+		annotations=ToolAnnotations(destructive_hint=True),
+		description="Delete one of your own chats for good. There is no undo, and a chat cannot be put back from its backup, so confirm_name must be set to the chat's exact current title. Its messages are saved as JSON in the local backup directory first, without any files attached to the chat; if that fails, nothing is deleted.",
+	)
+	def delete_chat(chat_id: str, confirm_name: str) -> dict:
+		with translated():
+			chat, exported = client.export_chat(chat_id)
+			if confirm_name != chat.name:
+				raise ToolError(f"confirm_name does not match. To delete this chat pass confirm_name={chat.name!r} exactly. Nothing has been changed.")
+
+			backup_path = backups.save_bytes(chat.project_uuid or _NO_PROJECT, _chat_backup_name(chat), exported)
+			try:
+				client.delete_chat(chat)
+			except ClaudeProjectsError as exception:
+				raise ToolError(f"{exception} A copy of the chat's messages was saved before that, at {backup_path}.") from exception
+
+		return {
+			"deleted": {
+				"chat_id": chat.uuid,
+				"name": chat.name,
+				"project_id": chat.project_uuid,
+			},
+			"backup_path": str(backup_path),
+		}
+
+
+def _chat_backup_name(chat: Chat) -> str:
+	"""Led by the uuid, so that the copy can be told apart whatever the title is.
+
+	The title is sanitized before the extension goes on, because a trailing period would otherwise merge with it and cost the file its `.json`.
+	"""
+	return f"{chat.uuid} {sanitize(chat.name, default_suffix=None)}.json"
 
 
 class translated:

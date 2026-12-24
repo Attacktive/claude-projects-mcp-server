@@ -1,7 +1,7 @@
 import pytest
 
 from claude_projects_mcp.errors import ApiError
-from claude_projects_mcp.models import Document, KnowledgeStats, Organization, Project, UploadedFile
+from claude_projects_mcp.models import Chat, Document, KnowledgeStats, Organization, Project, UploadedFile
 
 
 class TestKnowledgeStats:
@@ -91,6 +91,29 @@ class TestProject:
 	def test_a_missing_uuid_fails_loudly(self):
 		with pytest.raises(ApiError):
 			Project.parse({"name": "Infra"})
+
+
+class TestChat:
+	def test_parses_the_fields_it_needs(self):
+		chat = Chat.parse({"uuid": "c1", "name": "Plans", "project_uuid": "p1", "updated_at": "2026-12-24T00:00:00Z"}, organization_uuid="o1")
+
+		assert chat == Chat(uuid="c1", name="Plans", organization_uuid="o1", project_uuid="p1", updated_at="2026-12-24T00:00:00Z")
+
+	def test_a_chat_outside_any_project_names_none(self):
+		assert Chat.parse({"uuid": "c1", "name": "Plans", "project_uuid": None}, organization_uuid="o1").project_uuid is None
+
+	@pytest.mark.parametrize(("title", "name"), [("cut \ud83d", "cut ?"), ("whole 😀", "whole 😀"), ("계획", "계획"), (None, "")])
+	def test_only_half_an_emoji_changes_a_title(self, title, name):
+		"""A title cut in the middle of an emoji ends in a lone surrogate, which no tool result and no file name can carry."""
+		assert Chat.parse({"uuid": "c1", "name": title}, organization_uuid="o1").name == name
+
+	def test_a_missing_uuid_fails_loudly(self):
+		with pytest.raises(ApiError, match="uuid"):
+			Chat.parse({"name": "Plans"}, organization_uuid="o1")
+
+	def test_a_listing_without_its_envelope_fails_loudly(self):
+		with pytest.raises(ApiError, match="page of chats"):
+			Chat.parse_page([{"uuid": "c1"}], organization_uuid="o1")
 
 
 class TestDoc:

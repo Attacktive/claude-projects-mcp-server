@@ -961,6 +961,11 @@ class TestProjectTools:
 		assert PROJECT in api.projects, "a mistyped confirmation must change nothing"
 		assert "팀 지식 베이스" in str(exception_info.value), "should quote the name it wanted"
 
+		warning = "Deleting this project permanently deletes its chats, instructions, and description. The local backup holds only its documents and uploaded files."
+		description = next(tool.description for tool in await server.list_tools() if tool.name == "delete_project")
+		assert warning in description.split("confirm_name", 1)[0]
+		assert warning in str(exception_info.value).split("confirm_name=", 1)[0]
+
 	async def test_deletes_the_project_when_the_name_matches(self, api, server):
 		result = await call(server, "delete_project", project_id=PROJECT, confirm_name="팀 지식 베이스")
 

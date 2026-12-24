@@ -206,8 +206,10 @@ If you only want a task to stop running, `update_scheduled_task` with `enabled=f
 Running a task is not exposed at all.
 The API has an endpoint for it, but starting a billable Claude run is not something a tool call should be able to do by accident; set a schedule and let Cowork run it, or press the button in the web UI.
 
-`delete_project` is the sharpest tool here, because it takes every document and every uploaded file with it.
-It is deliberately awkward: `confirm_name` must match the project's current name exactly, and every text document and every uploaded file is copied to the backup directory before anything is deleted.
+**`delete_project` permanently deletes the project's chats, instructions, and description.**
+The local backup holds only its documents and uploaded files.
+To confirm deletion, set `confirm_name` to the project's exact current name.
+The tool copies every text document and every uploaded file to the backup directory before deleting anything.
 If that copy fails for any of them, or the files listing itself cannot be fetched, the project is left standing.
 An upload with no downloadable original blocks the deletion too: an image offers only a preview, which is a rendition rather than the file, so remove it in the web UI first or delete the project there.
 So does an upload the files listing gives no size for, or a size of zero, since the size is the only check on what a backup brought down.

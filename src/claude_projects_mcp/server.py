@@ -27,7 +27,7 @@ from .transport import CurlCffiTransport
 _INSTRUCTIONS = """Read and write Claude Cowork / claude.ai projects and their knowledge documents.
 
 These are shared team documents with no server-side undo, so writes are deliberately cautious: replacing an existing document requires overwrite=true, and the previous content is backed up locally first.
-Deleting a whole project takes every document in it, so delete_project needs the project's name typed back and backs every document and upload up first.
+Before asking for the project's exact name to confirm delete_project, warn the user that chats, instructions, and the project description are permanently lost; only documents and uploaded files are backed up.
 
 For more than a couple of edits, prefer pull_documents to a folder, edit the files with normal tools, then push_documents back — it is far cheaper than moving whole documents through tool calls one at a time.
 
@@ -195,15 +195,17 @@ def _register_update_project(server: MCPServer, client: ClaudeProjectsClient) ->
 
 
 def _register_delete_project(server: MCPServer, client: ClaudeProjectsClient, backups: BackupStore) -> None:
+	deletion_warning = "Deleting this project permanently deletes its chats, instructions, and description. The local backup holds only its documents and uploaded files."
+
 	@server.tool(
 		annotations=ToolAnnotations(destructive_hint=True),
-		description="Delete a project and everything in it. There is no server-side undo, so confirm_name must be set to the project's exact current name. Every text document and every file uploaded through the web UI is copied to the local backup directory first; if any of that fails, nothing is deleted. An upload with no downloadable original, such as an image, or one the listing gives no size for, blocks the deletion until it is removed in the web UI. Relay any `warning` verbatim; it reports a project that was already gone.",
+		description=f"Delete a project and everything in it. Before asking the user to confirm the project name, warn them: {deletion_warning} There is no server-side undo, so confirm_name must be set to the project's exact current name. Every text document and every file uploaded through the web UI is copied to the local backup directory first; if any of that fails, nothing is deleted. An upload with no downloadable original, such as an image, or one the listing gives no size for, blocks the deletion until it is removed in the web UI. Relay any `warning` verbatim; it reports a project that was already gone.",
 	)
 	def delete_project(project_id: str, confirm_name: str) -> dict:
 		with translated():
 			project = client.get_project(project_id)
 			if confirm_name != project.name:
-				raise ToolError(f"confirm_name does not match. To delete this project pass confirm_name={project.name!r} exactly. Nothing has been changed.")
+				raise ToolError(f"confirm_name does not match. Nothing has been changed. {deletion_warning} To delete this project pass confirm_name={project.name!r} exactly.")
 
 			# Backing up first is the precondition, not a courtesy: once the project is gone its documents and uploads are unreachable, so a failure here must stop everything.
 			# The uploads are checked before anything is written, because the store is append-only and a refusal after the documents were copied would leave a fresh set of orphans on every retry.

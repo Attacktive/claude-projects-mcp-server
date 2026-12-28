@@ -217,7 +217,7 @@ def _register_delete_project(server: MCPServer, client: ClaudeProjectsClient, ba
 
 	@server.tool(
 		annotations=ToolAnnotations(destructive_hint=True),
-		description=f"Delete a project and everything in it. Before asking the user to confirm the project name, warn them: {deletion_warning} There is no server-side undo, so confirm_name must be set to the project's exact current name. Every text document and every file uploaded through the web UI is copied to the local backup directory first; if any of that fails, nothing is deleted. An upload with no downloadable original, such as an image, or one the listing gives no size for, blocks the deletion until it is removed in the web UI. Relay any `warning` verbatim; it reports a project that was already gone.",
+		description=f"Delete a project and everything in it. Before asking the user to confirm the project name, warn them: {deletion_warning} There is no server-side undo, so confirm_name must be set to the project's exact current name. Every text document and every file uploaded through the web UI is copied to the local backup directory first; if any of that fails, nothing is deleted. An upload with no downloadable original, such as an image, or one the listing gives no size for, blocks the deletion until it is removed in the web UI. Relay any `warning` verbatim; it reports a project that was already gone, or that this account can no longer see.",
 	)
 	def delete_project(project_id: str, confirm_name: str) -> dict:
 		with translated():

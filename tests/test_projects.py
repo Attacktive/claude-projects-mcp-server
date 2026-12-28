@@ -7,9 +7,9 @@ Deleting a project takes every document with it, which is why the destructive ha
 import pytest
 
 from claude_projects_mcp.client import ClaudeProjectsClient
-from claude_projects_mcp.errors import ApiError, ConfigError, NotFoundError
+from claude_projects_mcp.errors import ApiError, AuthExpiredError, ConfigError, NotFoundError, RateLimitedError
 
-from .conftest import ORGANIZATION, PROJECT
+from .conftest import ORGANIZATION, PROJECT, fail_the_read_after, ignore, intercept, lose_the_reply_to
 
 
 class TestCreate:
@@ -166,6 +166,109 @@ class TestDelete:
 		client.delete_project(PROJECT)
 
 		assert PROJECT not in client._project_organizations
+
+	def test_a_delete_that_did_nothing_is_an_error(self, api, client):
+		"""What claude.ai did on 2026-12-28: it accepted the request, and the project stayed."""
+		ignore(api, "DELETE")
+
+		with pytest.raises(ApiError) as exception_info:
+			client.delete_project(PROJECT)
+
+		assert "still listed" in str(exception_info.value)
+		assert "accepted the request" in str(exception_info.value)
+
+	def test_deleting_once_more_after_that_works(self, api, client):
+		"""It did on 2026-12-28, so it is what the error suggests."""
+		send = api.request
+		ignore(api, "DELETE")
+		with pytest.raises(ApiError, match="once more"):
+			client.delete_project(PROJECT)
+
+		api.request = send
+
+		assert client.delete_project(PROJECT) is True
+
+	def test_a_project_that_was_still_listed_is_looked_for_again_next_time(self, api, client):
+		"""The delete may land late, and then the second try that the error suggests would end in a bare 404."""
+		ignore(api, "DELETE")
+		with pytest.raises(ApiError, match="once more"):
+			client.delete_project(PROJECT)
+
+		del api.projects[PROJECT]
+
+		with pytest.raises(NotFoundError, match="in any organization"):
+			client.get_project(PROJECT)
+
+	def test_a_404_for_a_project_that_is_still_listed_is_an_error(self, api, client):
+		"""How 0.8.0 went wrong with uploads: a 404 meant the wrong request, and was read as "already gone"."""
+		api.fail_once("DELETE", "/projects/", NotFoundError("Not found (HTTP 404)"))
+
+		with pytest.raises(ApiError) as exception_info:
+			client.delete_project(PROJECT)
+
+		assert "still listed" in str(exception_info.value)
+		assert "HTTP 404" in str(exception_info.value)
+
+	def test_a_project_somebody_else_deleted_first_was_already_gone(self, api, client):
+		client.resolve_organization_for_project(PROJECT)
+		del api.projects[PROJECT]
+
+		assert client.delete_project(PROJECT) is False
+
+	@pytest.mark.parametrize(
+		("failure", "deleted"),
+		[
+			pytest.param(AuthExpiredError("claude.ai rejected the session key (HTTP 403)."), False, id="403"),
+			pytest.param(RateLimitedError("claude.ai rate-limited the request (HTTP 429).", retry_after=0), False, id="429"),
+			pytest.param(ApiError("claude.ai returned HTTP 400.", status=400), False, id="400"),
+			pytest.param(ApiError("claude.ai returned HTTP 500.", status=500), True, id="500"),
+		],
+	)
+	def test_a_refused_delete_takes_no_credit_for_a_project_that_is_gone(self, api, client, failure, deleted):
+		"""Somebody else deleted it, or this account can no longer see it; only a failure that says nothing about the outcome leaves it to the list."""
+
+		def react(carry_out):
+			api.projects.pop(PROJECT, None)
+			raise failure
+
+		intercept(api, "DELETE", react)
+
+		assert client.delete_project(PROJECT) is deleted
+
+	def test_a_delete_that_cannot_be_checked_says_so(self, api, client):
+		fail_the_read_after(api, "DELETE", "/projects_v2")
+
+		with pytest.raises(ApiError) as exception_info:
+			client.delete_project(PROJECT)
+
+		assert "could not be listed again" in str(exception_info.value)
+		assert "HTTP 500" in str(exception_info.value)
+
+	def test_a_refused_delete_that_cannot_be_checked_says_that_too(self, api, client):
+		"""It means that the project is most likely still there."""
+		api.fail_once("DELETE", "/projects/", AuthExpiredError("claude.ai rejected the session key (HTTP 403)."))
+		fail_the_read_after(api, "DELETE", "/projects_v2")
+
+		with pytest.raises(ApiError) as exception_info:
+			client.delete_project(PROJECT)
+
+		assert "HTTP 500" in str(exception_info.value)
+		assert "HTTP 403" in str(exception_info.value)
+
+	def test_a_delete_whose_reply_was_lost_counts_when_the_project_is_gone(self, api, client):
+		lose_the_reply_to(api, "DELETE")
+
+		assert client.delete_project(PROJECT) is True
+
+	def test_a_refused_delete_does_not_blame_the_session_key(self, api, client):
+		"""An account that may not delete a project is refused with the status an expired key gets, and a fresh key would not help."""
+		api.fail_once("DELETE", "/projects/", AuthExpiredError("claude.ai rejected the session key (HTTP 403). It has probably expired."))
+
+		with pytest.raises(ApiError) as exception_info:
+			client.delete_project(PROJECT)
+
+		assert "expired" not in str(exception_info.value)
+		assert "may not be allowed" in str(exception_info.value)
 
 
 class TestPagination:

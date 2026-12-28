@@ -337,25 +337,32 @@ class ClaudeProjectsClient:
 		return Project.parse(raw, organization_uuid=organization_id)
 
 	def delete_project(self, project_id: str) -> bool:
-		"""True if this call removed it, False if it was already gone.
+		"""True if this call removed it, False if it was already gone or out of this account's sight, raising unless it is off the list of projects afterward.
 
 		This destroys every document and uploaded file in the project and there is no server-side undo.
 		The caller is expected to have backed them up first; see the `delete_project` tool, which will not run without the project's name typed back.
+
+		claude.ai has accepted this request and kept the project (observed 2026-12-28), so its answer alone proves nothing.
+		The list is what is checked because it has been seen both ways: still showing that project, and without one that was really deleted.
 		"""
 		try:
 			organization_id = self.resolve_organization_for_project(project_id)
 		except NotFoundError:
 			return False
 
+		reply, failure = self._attempt("DELETE", f"/organizations/{organization_id}/projects/{project_id}")
 		try:
-			self._request("DELETE", f"/organizations/{organization_id}/projects/{project_id}")
-		except NotFoundError:
-			return False
+			left = self._projects_in(organization_id)
+		except ClaudeProjectsError as exception:
+			raise ApiError(f"Whether project {project_id} was deleted is unknown, because the projects could not be listed again. {_why_unknown(failure, exception)}", status=0) from exception
 		finally:
-			# The uuid is meaningless now, and a stale mapping would answer for whatever takes its place.
+			# Even if the listing has just put it back: the delete may land late, and a stale mapping would answer for whatever takes the project's place.
 			self._project_organizations.pop(project_id, None)
 
-		return True
+		if project_id in {project.uuid for project in left}:
+			raise ApiError(f"Project {project_id} is still listed after claude.ai was asked to delete it. {_reason(reply, failure, 'the list of projects', 'delete it once more, which was enough the one time this was seen, or use the web UI')}", status=0) from failure
+
+		return not _was_refused(failure)
 
 	# ---------------------------------------------------------------- sharing
 
@@ -1235,9 +1242,10 @@ def _whereabouts(chat: Chat) -> str:
 	return f"in project {chat.project_uuid}"
 
 
-def _reason(reply: Any, failure: ClaudeProjectsError | None, read_again: str) -> str:
+def _reason(reply: Any, failure: ClaudeProjectsError | None, read_again: str, next_step: str = "the web UI is the way to do this for now") -> str:
 	"""Why a write came to nothing, as far as claude.ai said, for a caller that has since read `read_again` to see what became of it.
 
+	When claude.ai gave no reason, `next_step` is what to do instead.
 	A move is answered with `{moved, failed, failed_reasons}` (observed 2026-12-24).
 	No move has been refused yet, so what a refusal looks like in there is unknown, and it is quoted as it came.
 	"""
@@ -1255,7 +1263,7 @@ def _reason(reply: Any, failure: ClaudeProjectsError | None, read_again: str) ->
 	if refusal:
 		return f"It answered that this failed: {refusal!r}."
 
-	return "It accepted the request all the same, so the web UI is the way to do this for now."
+	return f"It accepted the request all the same, so {next_step}."
 
 
 def _was_refused(failure: ClaudeProjectsError | None) -> bool:

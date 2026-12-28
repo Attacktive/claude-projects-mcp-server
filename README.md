@@ -34,6 +34,10 @@ What that established, and what the implementation now relies on:
 - Two documents may share a `file_name`, which is what lets a save create the replacement before deleting the original rather than the other way round.
 - Projects have no such limitation: `PUT` takes a partial body, so an update touches only the fields it is given.
 - Project instructions (`prompt_template`) come back only from a single-project fetch — never from a listing or a create response, which is why `get_project` exists separately.
+- A `DELETE` on a project can be accepted and come to nothing.
+  On 2026-12-28 a throwaway project, deleted right after a change to its access list, was still listed and still opened almost a minute and a half later; deleting it once more took it off the list within seconds.
+  It does not happen every time: in the live suite's run later that day, a new project whose access list had not been touched was off the list at the first try.
+  Why that one `DELETE` did nothing is unknown, so `delete_project` lists the projects again and counts a project as deleted only when it is no longer there.
 
 Scheduled tasks (observed 2026-08-08) sit at `/organizations/{organization}/cowork/scheduled_tasks` and behave unlike anything else here:
 
@@ -259,6 +263,7 @@ The local backup holds only its documents and uploaded files.
 To confirm deletion, set `confirm_name` to the project's exact current name.
 The tool copies every text document and every uploaded file to the backup directory before deleting anything.
 If that copy fails for any of them, or the files listing itself cannot be fetched, the project is left standing.
+After the deletion it lists the projects again, and if this one is still there, or the list cannot be read, it reports an error that names the folder holding the copies.
 An upload with no downloadable original blocks the deletion too: an image offers only a preview, which is a rendition rather than the file, so remove it in the web UI first or delete the project there.
 So does an upload the files listing gives no size for, or a size of zero, since the size is the only check on what a backup brought down.
 

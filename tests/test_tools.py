@@ -11,10 +11,10 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from claude_projects_mcp.client import ClaudeProjectsClient
 from claude_projects_mcp.config import Settings
-from claude_projects_mcp.errors import ApiError, NotFoundError
+from claude_projects_mcp.errors import ApiError, AuthExpiredError, NotFoundError
 from claude_projects_mcp.server import build_server
 
-from .conftest import ORGANIZATION, PROJECT, call, locked_out, needs_permission_bits
+from .conftest import ORGANIZATION, PROJECT, call, ignore, intercept, locked_out, needs_permission_bits
 
 pytestmark = pytest.mark.anyio
 
@@ -1030,6 +1030,42 @@ class TestProjectTools:
 		assert [Path(path).read_text(encoding="utf-8") for path in result["backup_paths"]] == ["back this up"]
 		assert PROJECT not in api.projects
 
+	async def test_a_refused_deletion_is_not_reported_as_done(self, api, server):
+		"""An account that loses its access while the documents are being copied is refused, and no longer finds the project on its list."""
+
+		def react(carry_out):
+			del api.projects[PROJECT]
+			raise AuthExpiredError("claude.ai rejected the session key (HTTP 403).")
+
+		intercept(api, "DELETE", react)
+
+		result = await call(server, "delete_project", project_id=PROJECT, confirm_name="팀 지식 베이스")
+
+		assert result["deleted"] is None
+		assert "can no longer see it" in result["warning"]
+		assert "This call deleted nothing" in result["warning"]
+
+	async def test_a_deletion_that_did_nothing_is_an_error_that_says_where_the_copies_are(self, api, server, tmp_path):
+		"""The project may turn out to be gone after all, and nothing else would say where its documents are by then."""
+		api.add_document(PROJECT, "notes.md", "hello")
+		ignore(api, "DELETE")
+
+		with pytest.raises(ToolError) as exception_info:
+			await call(server, "delete_project", project_id=PROJECT, confirm_name="팀 지식 베이스")
+
+		[copy] = (tmp_path / "trash").rglob("*notes.md")
+		assert "still listed" in str(exception_info.value)
+		assert str(copy.parent) in str(exception_info.value)
+
+	async def test_a_failed_deletion_of_an_empty_project_speaks_of_no_copies(self, api, server):
+		ignore(api, "DELETE")
+
+		with pytest.raises(ToolError) as exception_info:
+			await call(server, "delete_project", project_id=PROJECT, confirm_name="팀 지식 베이스")
+
+		assert "still listed" in str(exception_info.value)
+		assert "copied" not in str(exception_info.value)
+
 	async def test_every_document_is_backed_up_before_the_project_goes(self, api, server, tmp_path):
 		api.add_document(PROJECT, "notes.md", "hello")
 		api.add_document(PROJECT, "plan.md", "later")
@@ -1193,8 +1229,6 @@ class TestProjectTools:
 
 class TestErrorTranslation:
 	async def test_an_expired_session_says_how_to_recover(self, api, server):
-		from claude_projects_mcp.errors import AuthExpiredError
-
 		api.fail_once("GET", "/organizations$", AuthExpiredError("claude.ai rejected the session key. Copy a fresh sessionKey cookie."))
 
 		with pytest.raises(ToolError) as exception_info:

@@ -232,7 +232,14 @@ def _register_delete_project(server: MCPServer, client: ClaudeProjectsClient, ba
 			# Listed again once the documents are done, so an upload added meanwhile is backed up too rather than deleted off a stale list.
 			uploads = _uploads_to_back_up(client, project_id)
 			backup_paths.extend(str(path) for path in _backup_uploads(client, backups, project_id, uploads))
-			deleted = client.delete_project(project_id)
+			try:
+				deleted = client.delete_project(project_id)
+			except ClaudeProjectsError as exception:
+				if not backup_paths:
+					raise
+
+				# The project may be gone all the same, and then nothing else says where its copies are.
+				raise ToolError(f"{exception} Its documents and uploaded files were copied before that, to {Path(backup_paths[0]).parent}.") from exception
 
 		target = {
 			"uuid": project.uuid,
@@ -242,7 +249,7 @@ def _register_delete_project(server: MCPServer, client: ClaudeProjectsClient, ba
 		if not deleted:
 			return with_warning(
 				{"deleted": None, "already_gone": target, "backup_paths": backup_paths},
-				f"Project {project.name!r} ({project.uuid}) was already gone when deletion was requested. This call deleted nothing; the local backups were kept.",
+				f"Project {project.name!r} ({project.uuid}) was already gone when deletion was requested, or this account can no longer see it. This call deleted nothing; the local backups were kept.",
 			)
 
 		return {"deleted": target, "backup_paths": backup_paths}

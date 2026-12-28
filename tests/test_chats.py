@@ -201,6 +201,18 @@ class TestMoving:
 		assert "fresh" not in str(exception_info.value)
 		assert "may not be allowed" in str(exception_info.value)
 
+	def test_a_refused_move_that_cannot_be_checked_says_that_too(self, api, client):
+		"""It means that the chat is most likely still where it was."""
+		chat_id = api.add_chat(ORGANIZATION, project_uuid=PROJECT)
+		api.fail_once("POST", "/move_many$", ApiError("claude.ai returned HTTP 400: this project is full.", status=400))
+		fail_the_read_after(api, "POST", "/chat_conversations/")
+
+		with pytest.raises(ApiError) as exception_info:
+			client.move_chat(chat_id, ELSEWHERE)
+
+		assert "HTTP 500" in str(exception_info.value)
+		assert "this project is full" in str(exception_info.value)
+
 
 class TestExporting:
 	def test_an_export_carries_every_message_in_full(self, api, client):
@@ -405,6 +417,18 @@ class TestDeleting:
 			client.delete_chat(chat)
 
 		assert "still opens" in str(exception_info.value)
+		assert "this chat is locked" in str(exception_info.value)
+
+	def test_a_refused_delete_that_cannot_be_checked_says_that_too(self, api, client):
+		"""It means that the chat is most likely still there."""
+		chat, _ = client.export_chat(api.add_chat(ORGANIZATION))
+		api.fail_once("DELETE", "/chat_conversations/", ApiError("claude.ai returned HTTP 400: this chat is locked.", status=400))
+		fail_the_read_after(api, "DELETE", "/chat_conversations/")
+
+		with pytest.raises(ApiError) as exception_info:
+			client.delete_chat(chat)
+
+		assert "HTTP 500" in str(exception_info.value)
 		assert "this chat is locked" in str(exception_info.value)
 
 

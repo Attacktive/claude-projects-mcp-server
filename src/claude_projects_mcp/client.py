@@ -756,7 +756,7 @@ class ClaudeProjectsClient:
 		try:
 			after = self._chat_in(organization_id, chat_id)
 		except ClaudeProjectsError as exception:
-			raise ApiError(f"Whether chat {chat_id} moved to project {project_id} is unknown, because it could not be read again. Before the move it was {_whereabouts(before)}. {exception}", status=0) from exception
+			raise ApiError(f"Whether chat {chat_id} moved to project {project_id} is unknown, because it could not be read again. Before the move it was {_whereabouts(before)}. {_why_unknown(failure, exception)}", status=0) from exception
 
 		if after is None:
 			raise ApiError(f"Chat {chat_id} can no longer be found after its move to project {project_id}. Before the move it was {_whereabouts(before)}.", status=0)
@@ -800,7 +800,7 @@ class ClaudeProjectsClient:
 		try:
 			left = self._chat_in(chat.organization_uuid, chat.uuid)
 		except ClaudeProjectsError as exception:
-			raise ApiError(f"Whether chat {chat.uuid} was deleted is unknown, because it could not be looked up again. {exception}", status=0) from exception
+			raise ApiError(f"Whether chat {chat.uuid} was deleted is unknown, because it could not be looked up again. {_why_unknown(failure, exception)}", status=0) from exception
 
 		if left is not None:
 			raise ApiError(f"Chat {chat.uuid} still opens after claude.ai was asked to delete it. {_reason(reply, failure, 'the chat')}", status=0) from failure

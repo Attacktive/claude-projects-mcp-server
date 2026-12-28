@@ -261,7 +261,7 @@ class CurlCffiTransport:
 			raise RefusedError(_REFUSED_HELP, status=status, body=self._safe(body))
 
 		if status == 404:
-			raise NotFoundError(f"Not found (HTTP 404): {response.url}")
+			raise NotFoundError(f"Not found at {response.url} (HTTP 404).")
 
 		if status == 429:
 			raise RateLimitedError(

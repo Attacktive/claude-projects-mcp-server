@@ -17,6 +17,7 @@ from claude_projects_mcp import transport as transport_module
 from claude_projects_mcp.errors import (
 	ApiError,
 	AuthExpiredError,
+	ClaudeProjectsError,
 	CloudflareBlockedError,
 	NotFoundError,
 	RateLimitedError,
@@ -286,6 +287,17 @@ def test_404_is_not_found(transport, httpserver):
 
 	with pytest.raises(NotFoundError):
 		transport.request("GET", "/docs/gone")
+
+
+@pytest.mark.parametrize("status", [403, 404, 500])
+def test_what_claude_ai_answered_ends_like_a_sentence(transport, httpserver, status):
+	"""Tools add advice after these messages, and it ran on from the reply or the address."""
+	httpserver.expect_request("/api/docs/d1").respond_with_json({"error": "no"}, status=status)
+
+	with pytest.raises(ClaudeProjectsError) as exception_info:
+		transport.request("GET", "/docs/d1")
+
+	assert str(exception_info.value).endswith(".")
 
 
 def test_429_carries_retry_after(transport, httpserver):

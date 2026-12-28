@@ -93,6 +93,10 @@ class ConcurrentEditError(ClaudeProjectsError):
 		self.actual_uuid = actual_uuid
 
 
+class CreatorAccessError(ClaudeProjectsError):
+	"""The change was to the access of the person who created the project, which is left alone."""
+
+
 class KnowledgeFullError(ClaudeProjectsError):
 	"""A write was refused because the project knowledge capacity or search threshold was exceeded."""
 

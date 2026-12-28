@@ -228,7 +228,11 @@ def test_a_project_round_trips(client, organization_id):
 		assert created.uuid
 
 		# The create response carries no prompt_template, so instructions need the fetch.
-		assert client.get_project(created.uuid).name == CONTRACT_PROJECT
+		fetched = client.get_project(created.uuid)
+		assert fetched.name == CONTRACT_PROJECT
+
+		[access] = client.list_access(created.uuid)
+		assert (access.person.uuid, access.level) == (fetched.creator_uuid, "edit"), "a new private project is shared with nobody but its creator"
 
 		updated = client.update_project(
 			created.uuid,

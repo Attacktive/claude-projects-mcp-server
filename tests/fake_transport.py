@@ -21,6 +21,11 @@ _ORGANIZATIONS = re.compile(r"^/organizations$")
 _PROJECTS = re.compile(r"^/organizations/(?P<organization>[^/]+)/projects$")
 _PROJECTS_V2 = re.compile(r"^/organizations/(?P<organization>[^/]+)/projects_v2$")
 _PROJECT = re.compile(r"^/organizations/(?P<organization>[^/]+)/projects/(?P<project>[^/]+)$")
+_PROJECT_ACCOUNTS = re.compile(r"^/organizations/(?P<organization>[^/]+)/projects/(?P<project>[^/]+)/accounts$")
+_PROJECT_ACCOUNT = re.compile(r"^/organizations/(?P<organization>[^/]+)/projects/(?P<project>[^/]+)/accounts/(?P<account>[^/]+)$")
+# Where the web UI POSTs the people it shares a project with (captured 2026-12-24), as `{"accounts": [{"email_address", "account_uuid"}], "role"}`.
+_SHARE_PROJECT = re.compile(r"^/organizations/(?P<organization>[^/]+)/projects/(?P<project>[^/]+)/accounts_bulk$")
+_MEMBERS = re.compile(r"^/organizations/(?P<organization>[^/]+)/members_v2$")
 _DOCUMENTS = re.compile(r"^/organizations/(?P<organization>[^/]+)/projects/(?P<project>[^/]+)/docs$")
 _DOCUMENT = re.compile(r"^/organizations/(?P<organization>[^/]+)/projects/(?P<project>[^/]+)/docs/(?P<document>[^/]+)$")
 _KNOWLEDGE_STATS = re.compile(r"^/organizations/(?P<organization>[^/]+)/projects/(?P<project>[^/]+)/kb/stats$")
@@ -67,6 +72,9 @@ class FakeClaudeProjectsApi:
 		self.unlisted_knowledge: dict[str, int] = {}
 		self.scheduled_tasks: dict[str, dict] = {}
 		self.chats: dict[str, dict] = {}
+		self.members: dict[str, dict] = {}
+		# Who has access to each project, by account uuid, under the names the API has for it: `view` and `user`.
+		self.roles: dict[str, dict[str, str]] = {}
 		self.log: list[tuple[str, str]] = []
 		# The JSON body of each logged request, or None for one without, in the same order as `log`.
 		self.bodies: list[Any] = []
@@ -94,6 +102,7 @@ class FakeClaudeProjectsApi:
 		is_private: bool = False,
 		search_threshold: int | None = 50_000,
 		max_knowledge_size: int | None = 2_000_000,
+		creator_uuid: str = "account-creator",
 	) -> str:
 		self.projects[uuid] = {
 			"uuid": uuid,
@@ -101,6 +110,7 @@ class FakeClaudeProjectsApi:
 			"description": description,
 			"prompt_template": instructions,
 			"is_private": is_private,
+			"creator": {"uuid": creator_uuid, "full_name": "Creator"},
 			"created_at": self._stamp(),
 			"updated_at": self._stamp(),
 			"_organization": organization_uuid,
@@ -191,6 +201,13 @@ class FakeClaudeProjectsApi:
 		}
 
 		return uuid
+
+	def add_member(self, organization_uuid: str, name: str, email_address: str, uuid: str | None = None) -> str:
+		"""Put a person in an organization and hand back their account's uuid."""
+		account_uuid = uuid or self._next_uuid()
+		self.members[account_uuid] = {"uuid": account_uuid, "full_name": name, "email_address": email_address, "_organization": organization_uuid}
+
+		return account_uuid
 
 	def fail_once(self, method: str, path_pattern: str, exception: Exception) -> None:
 		"""Make the next matching request raise, then behave normally again."""
@@ -298,6 +315,16 @@ class FakeClaudeProjectsApi:
 		if match:
 			return self._public_project(self._find_project(match["project"]))
 
+		match = _PROJECT_ACCOUNTS.match(path)
+		if match:
+			self._find_project(match["project"])
+
+			return [self._public_access(match["project"], account_uuid, role) for account_uuid, role in self.roles.get(match["project"], {}).items()]
+
+		match = _MEMBERS.match(path)
+		if match:
+			return self._members_page(match["organization"], parameters)
+
 		match = _DOCUMENTS.match(path)
 		if match:
 			self._find_project(match["project"])
@@ -374,11 +401,18 @@ class FakeClaudeProjectsApi:
 		if match:
 			return self._move_chats(match["organization"], body)
 
-		match = _DOCUMENTS.match(path)
-		if not match:
-			raise ApiError(f"FakeClaudeProjectsApi has no route for POST {path}", status=404)
+		match = _SHARE_PROJECT.match(path)
+		if match:
+			return self._share_project(match["organization"], match["project"], body)
 
-		self._find_project(match["project"])
+		match = _DOCUMENTS.match(path)
+		if match:
+			return self._create_document(match["project"], body)
+
+		raise ApiError(f"FakeClaudeProjectsApi has no route for POST {path}", status=404)
+
+	def _create_document(self, project_uuid: str, body: dict) -> dict:
+		self._find_project(project_uuid)
 		if "file_name" not in body or "content" not in body:
 			raise ApiError(f"POST body must carry file_name and content, got {sorted(body)}", status=400)
 
@@ -390,10 +424,14 @@ class FakeClaudeProjectsApi:
 			"content": body["content"],
 			"created_at": self._stamp(),
 		}
-		self.documents.setdefault(match["project"], []).append(document)
+		self.documents.setdefault(project_uuid, []).append(document)
 		return self._public_document(document, with_content=True)
 
 	def _put(self, path: str, body: dict) -> Any:
+		match = _PROJECT_ACCOUNT.match(path)
+		if match:
+			return self._change_role(match["project"], match["account"], body)
+
 		match = _PROJECT.match(path)
 		if not match:
 			raise ApiError(f"FakeClaudeProjectsApi has no route for PUT {path}", status=404)
@@ -533,6 +571,40 @@ class FakeClaudeProjectsApi:
 		# The create response omits prompt_template, exactly like the listing.
 		return self._public_project(self.projects[uuid], with_instructions=False)
 
+	def _members_page(self, organization_uuid: str, parameters: dict[str, str]) -> dict:
+		"""An organization's members, narrowed by a `search` that matches any part of a name or an address."""
+		wanted = parameters.get("search", "").casefold()
+		rows = []
+		for member in self.members.values():
+			if member["_organization"] == organization_uuid and wanted in f"{member['full_name']} {member['email_address']}".casefold():
+				rows.append({"type": "member", "member": {"account": self._public_account(member), "role": "user", "seat_tier": "team_tier_1"}})
+
+		return self._page(rows, parameters)
+
+	def _share_project(self, organization_uuid: str, project_uuid: str, body: dict) -> None:
+		self._find_project(project_uuid)
+		if body["role"] not in ("view", "user"):
+			raise ApiError(f"role: {body['role']!r} is not a role", status=400)
+
+		for target in body["accounts"]:
+			member = self.members.get(target["account_uuid"])
+			if member is None or member["_organization"] != organization_uuid or member["email_address"] != target["email_address"]:
+				raise NotFoundError("No such member")
+
+			self.roles.setdefault(project_uuid, {})[target["account_uuid"]] = body["role"]
+
+	def _change_role(self, project_uuid: str, account_uuid: str, body: dict) -> dict:
+		roles = self.roles.get(project_uuid, {})
+		if account_uuid not in roles:
+			raise NotFoundError(f"Account {account_uuid} has no access to project {project_uuid}")
+
+		if body["role"] == "none":
+			del roles[account_uuid]
+		else:
+			roles[account_uuid] = body["role"]
+
+		return self._public_access(project_uuid, account_uuid, body["role"])
+
 	def _create_scheduled_task(self, organization_uuid: str, body: dict) -> dict:
 		if "name" not in body:
 			raise ApiError("name: Field required", status=400)
@@ -603,6 +675,13 @@ class FakeClaudeProjectsApi:
 			public.pop("prompt_template", None)
 
 		return public
+
+	@staticmethod
+	def _public_account(member: dict) -> dict:
+		return {key: value for key, value in member.items() if not key.startswith("_")}
+
+	def _public_access(self, project_uuid: str, account_uuid: str, role: str) -> dict:
+		return {"project_uuid": project_uuid, "role": role, "account": self._public_account(self.members[account_uuid])}
 
 	@staticmethod
 	def _public_chat(chat: dict) -> dict:

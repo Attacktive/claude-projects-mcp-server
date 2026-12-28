@@ -9,11 +9,12 @@ import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, Protocol
+from urllib.parse import urlencode
 
 from .capacity import Verdict, admits, candidates, judge, line_of, refusal, tokens_of
-from .errors import AmbiguousDocError, ApiError, AuthExpiredError, BackupError, ClaudeProjectsError, ConcurrentEditError, ConfigError, DocExistsError, KnowledgeFullError, NotFoundError, RateLimitedError, ScheduledTaskCronRequestError
+from .errors import AmbiguousDocError, ApiError, AuthExpiredError, BackupError, ClaudeProjectsError, ConcurrentEditError, ConfigError, CreatorAccessError, DocExistsError, KnowledgeFullError, NotFoundError, RateLimitedError, ScheduledTaskCronRequestError
 from .identifiers import chat_project_id
-from .models import Chat, Document, KnowledgeStats, Organization, Project, ScheduledTask, UploadedFile
+from .models import ROLES, Access, Chat, Document, KnowledgeStats, Organization, Person, Project, ScheduledTask, UploadedFile
 from .transport import HttpMethod, Transport
 
 _UUID_LIKE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
@@ -30,6 +31,9 @@ _PROJECT_PAGE_SIZE = 100
 # The largest page of chats the API has been seen to accept (2026-12-24).
 _CHAT_PAGE_SIZE = 50
 
+# The largest page of an organization's members that has been asked for so far (2026-12-24).
+_MEMBER_PAGE_SIZE = 10
+
 # A runaway guard, not an expected limit.
 _MAX_PAGES = 100
 
@@ -41,6 +45,9 @@ _BEFORE_THE_FIRST_MESSAGE = "00000000-0000-4000-8000-000000000000"
 
 # How a reply ended that may have nothing in it, because it was over before it began (seen in chats and notes that others have published, 2026-12-24).
 _OVER_BEFORE_IT_BEGAN = frozenset({"refusal", "user_canceled"})
+
+# The member search finds part of an address as well, so a blank or a domain alone could match a whole organization.
+_WHOLE_ADDRESS = re.compile(r"[^@\s]+@[^@\s]+")
 
 _CHAT_ID_HELP = "A chat's id is the last part of its address, https://claude.ai/chat/<id>, and list_chats gives the ids of your own chats in a project."
 
@@ -162,11 +169,16 @@ class ClaudeProjectsClient:
 
 				self._sleep(min(delay, _MAX_RETRY_DELAY))
 
-	def _pages[Row](self, path: str, page_size: int, parse: Callable[[Any], tuple[list[Row], bool]], listing: str) -> Iterator[list[Row]]:
+	def _pages[Row](self, path: str, page_size: int, parse: Callable[[Any], tuple[list[Row], bool]], listing: str, search: str | None = None) -> Iterator[list[Row]]:
 		"""Every page of a listing that comes in `{data, pagination}`, walked to the end."""
+		narrowing = {}
+		if search is not None:
+			narrowing["search"] = search
+
 		offset = 0
 		for _ in range(_MAX_PAGES):
-			page, has_more = parse(self._request("GET", f"{path}?limit={page_size}&offset={offset}"))
+			query = urlencode({**narrowing, "limit": page_size, "offset": offset})
+			page, has_more = parse(self._request("GET", f"{path}?{query}"))
 			yield page
 			if not has_more or not page:
 				return
@@ -344,6 +356,105 @@ class ClaudeProjectsClient:
 			self._project_organizations.pop(project_id, None)
 
 		return True
+
+	# ---------------------------------------------------------------- sharing
+
+	def _access_path(self, project_id: str) -> str:
+		return f"/organizations/{self.resolve_organization_for_project(project_id)}/projects/{project_id}/accounts"
+
+	def list_access(self, project_id: str) -> list[Access]:
+		"""The people a project is shared with by name, and what each may do.
+
+		An account may be allowed to open a project and not to see this.
+		What claude.ai answers then has not been seen, but an expired session key gets an HTTP 403 (observed 2026-11-17 and later), so a refusal does not say which of the two it was.
+		"""
+		path = self._access_path(project_id)
+		try:
+			raw = self._request("GET", path)
+		except (AuthExpiredError, NotFoundError) as exception:
+			raise NotFoundError(f"claude.ai refused to show who has access to project {project_id} (HTTP 401, 403, or 404). This account may not be allowed to see that. If list_projects is refused as well, the session key has expired.") from exception
+
+		return Access.parse_list(raw)
+
+	def _access_held(self, project_id: str, holds: Callable[[Person], bool]) -> Access | None:
+		"""The access of the first person that `holds` accepts, or None when they have none."""
+		for access in self.list_access(project_id):
+			if holds(access.person) and access.level != "none":
+				return access
+
+		return None
+
+	def _member_at(self, project_id: str, email_address: str) -> Person:
+		"""The one member of the project's organization with exactly this address.
+
+		The search finds part of a name or an address as well, so what it returns is checked rather than trusted: access given to the nearest match could go to a stranger.
+		"""
+		if not _WHOLE_ADDRESS.fullmatch(email_address):
+			raise NotFoundError(f"{email_address!r} is not one whole email address, so nobody was looked up and nothing was sent. Ask the user for the person's address rather than guessing it.")
+
+		organization_id = self.resolve_organization_for_project(project_id)
+		pages = self._pages(
+			f"/organizations/{organization_id}/members_v2",
+			_MEMBER_PAGE_SIZE,
+			Person.parse_page,
+			f"members listing for organization {organization_id}",
+			search=email_address,
+		)
+
+		found = [person for page in pages for person in page if person is not None and person.has_address(email_address)]
+		if len(found) != 1:
+			raise NotFoundError(f"{len(found)} members of this project's organization have the email address {email_address!r}, and it has to be exactly one, so nothing was sent. Check the spelling with the user rather than trying a similar address. Somebody outside the organization cannot be given access from here.")
+
+		return found[0]
+
+	def share_project(self, project: Project, email_address: str, level: str) -> Access:
+		"""Let a person `view` or `edit` a project, and return the access they had before, which is what undoing this takes.
+
+		Somebody who already has that access is left alone, since asking again could email them again.
+		"""
+		email_address = email_address.strip()
+		before = self._access_held(project.uuid, lambda person: person.has_address(email_address))
+		if before is None:
+			before = Access(self._member_at(project.uuid, email_address), "none")
+
+		if before.level != level:
+			self._change_access(project, before, level)
+
+		return before
+
+	def unshare_project(self, project: Project, email_address: str) -> Access:
+		"""Take a person's access to a project away, and return what it was."""
+		email_address = email_address.strip()
+		before = self._access_held(project.uuid, lambda person: person.has_address(email_address))
+		if before is None:
+			raise NotFoundError(f"Project {project.name!r} is not shared with anybody whose email address is {email_address!r}, so nothing was changed. list_project_access shows whom it is shared with.")
+
+		self._change_access(project, before, "none")
+
+		return before
+
+	def _change_access(self, project: Project, before: Access, level: str) -> None:
+		"""Give the person in `before` another level of access, raising unless the project's access list shows it afterward.
+
+		The first request is the web UI's own for somebody new (captured 2026-12-24).
+		The second, for somebody who already has access, comes from a public copy of the web UI's API and works on claude.ai too (tried 2026-12-28).
+		"""
+		_refuse_unless_changeable(project, before)
+
+		person = before.person
+		path = self._access_path(project.uuid)
+		if before.level == "none":
+			reply, failure = self._attempt("POST", f"{path}_bulk", {"accounts": [{"email_address": person.email_address, "account_uuid": person.uuid}], "role": ROLES[level]})
+		else:
+			reply, failure = self._attempt("PUT", f"{path}/{person.uuid}", {"role": ROLES[level]})
+
+		try:
+			after = self._access_held(project.uuid, lambda candidate: candidate.uuid == person.uuid) or Access(person, "none")
+		except ClaudeProjectsError as exception:
+			raise ApiError(f"Whether {person.email_address} now has `{level}` access to project {project.name!r} is unknown, because the list of who has access could not be read again. Before this it was `{before.level}`. {_why_unreadable(failure, exception, person.email_address)}", status=0) from exception
+
+		if after.level != level:
+			raise ApiError(f"{person.email_address} should now have `{level}` access to project {project.name!r}, but the list of who has access says `{after.level}`. {_reason(reply, failure, 'the list of who has access')}", status=0) from failure
 
 	# -------------------------------------------------------------- documents
 
@@ -644,7 +755,7 @@ class ClaudeProjectsClient:
 			raise ApiError(f"Chat {chat_id} can no longer be found after its move to project {project_id}. Before the move it was {_whereabouts(before)}.", status=0)
 
 		if after.project_uuid != project_id:
-			raise ApiError(f"Chat {chat_id} is still {_whereabouts(after)} after claude.ai was asked to move it to project {project_id}. {_reason(reply, failure)}", status=0) from failure
+			raise ApiError(f"Chat {chat_id} is still {_whereabouts(after)} after claude.ai was asked to move it to project {project_id}. {_reason(reply, failure, 'the chat')}", status=0) from failure
 
 		return before
 
@@ -685,7 +796,7 @@ class ClaudeProjectsClient:
 			raise ApiError(f"Whether chat {chat.uuid} was deleted is unknown, because it could not be looked up again. {exception}", status=0) from exception
 
 		if left is not None:
-			raise ApiError(f"Chat {chat.uuid} still opens after claude.ai was asked to delete it. {_reason(reply, failure)}", status=0) from failure
+			raise ApiError(f"Chat {chat.uuid} still opens after claude.ai was asked to delete it. {_reason(reply, failure, 'the chat')}", status=0) from failure
 
 	# -------------------------------------------------------- scheduled tasks
 
@@ -1124,15 +1235,15 @@ def _whereabouts(chat: Chat) -> str:
 	return f"in project {chat.project_uuid}"
 
 
-def _reason(reply: Any, failure: ClaudeProjectsError | None) -> str:
-	"""Why a write to a chat came to nothing, as far as claude.ai said, for a caller that has read the chat again since.
+def _reason(reply: Any, failure: ClaudeProjectsError | None, read_again: str) -> str:
+	"""Why a write came to nothing, as far as claude.ai said, for a caller that has since read `read_again` to see what became of it.
 
 	A move is answered with `{moved, failed, failed_reasons}` (observed 2026-12-24).
 	No move has been refused yet, so what a refusal looks like in there is unknown, and it is quoted as it came.
 	"""
 	if isinstance(failure, AuthExpiredError):
 		# Its own message asks for a fresh session key, which would change nothing here.
-		return "claude.ai refused the request (HTTP 401 or 403). The session key still works, since it has just read the chat, so this account may not be allowed to do that."
+		return f"claude.ai refused the request (HTTP 401 or 403). The session key still works, since it has just read {read_again}, so this account may not be allowed to do that."
 
 	if failure is not None:
 		return str(failure)
@@ -1145,6 +1256,48 @@ def _reason(reply: Any, failure: ClaudeProjectsError | None) -> str:
 		return f"It answered that this failed: {refusal!r}."
 
 	return "It accepted the request all the same, so the web UI is the way to do this for now."
+
+
+def _was_refused(failure: ClaudeProjectsError | None) -> bool:
+	"""Whether claude.ai turned a write down, which a timeout or an HTTP 500 is not: the write may have landed all the same."""
+	if isinstance(failure, ApiError):
+		return 400 <= failure.status < 500
+
+	return failure is not None
+
+
+def _why_unknown(failure: ClaudeProjectsError | None, exception: ClaudeProjectsError) -> str:
+	"""Why nobody can say what became of a write: `exception` stopped the read that would have shown it, and `failure`, if any, the write itself."""
+	if failure is None:
+		return str(exception)
+
+	return f"{exception} The request itself had failed too: {failure}"
+
+
+def _refuse_unless_changeable(project: Project, before: Access) -> None:
+	"""Raise for an access that is not to be changed from here: that of whoever created the project, and one that could not be given back."""
+	person = before.person
+	created_it = project.was_created_by(person)
+	if created_it is None:
+		raise ApiError(f"claude.ai did not say who created project {project.name!r}. The creator's access is left alone, and {person.email_address} could be the creator, so nothing was sent. The web UI is the way to change who has access to this project.", status=0)
+
+	if created_it:
+		raise CreatorAccessError(f"{person.email_address} created project {project.name!r}, and the creator's access is left alone, so nothing was sent.")
+
+	if before.level not in ROLES:
+		raise ApiError(f"{person.email_address} has `{before.level}` access to project {project.name!r}, which could not be given back from here, so nothing was sent. The web UI is the way to change it.", status=0)
+
+
+def _why_unreadable(failure: ClaudeProjectsError | None, exception: ClaudeProjectsError, email_address: str) -> str:
+	"""Why an access list that was read just before a change could not be read after it.
+
+	An account that has taken its own access away may be the reason, unless the change was refused as well.
+	"""
+	reason = _why_unknown(failure, exception)
+	if isinstance(exception, NotFoundError) and not _was_refused(failure):
+		return f"{reason} If {email_address} is this account's own address, the change has most likely worked, and this account can no longer see who has access."
+
+	return reason
 
 
 def _delete_each(uuids: list[str], delete: Callable[[str], object]) -> tuple[list[str], list[str]]:

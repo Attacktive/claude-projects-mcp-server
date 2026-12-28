@@ -1,7 +1,7 @@
 # Claude Projects MCP Server
 
 An MCP server that gives Claude Code read and write access to Claude Cowork / claude.ai projects, the knowledge documents ("Context" files) inside them, and the scheduled tasks that run against them.
-It also lists, moves, and deletes your own chats in those projects.
+It also lists, moves, and deletes your own chats in those projects, and shares a project with the people you name.
 
 Cowork keeps a team's shared documents inside the web UI, where Claude Code cannot see them.
 This server closes that gap, so notes written in Cowork can be read, edited, and written back from the terminal — and the projects that hold them can be created, renamed, and retired without leaving the editor.
@@ -18,7 +18,8 @@ This server closes that gap, so notes written in Cowork can be read, edited, and
 
 All tools are implemented and covered by automated tests, and the read-and-write path for text documents, projects, and scheduled tasks has been verified against the real API — `tests/live/test_contract.py` round-trips a document through create, read, replace, and delete, a project through create, read, update, and delete, and a scheduled task through create, read, schedule, pause, and delete.
 Files uploaded through the web UI, such as PDFs, are listed, pulled, pushed, and backed up before a deletion; the listing and `pull_documents` have run against real PDFs, and adding and removing an upload against a real PNG, but the pre-delete backup of uploads has only run against the in-memory fake (see To do).
-The chat tools are the newest: all three have run against the real API, though not yet as part of that live suite (see To do).
+The chat and sharing tools are the newest: all six have run against the real API, though the live suite's own chat test has not (see To do).
+Of sharing, the suite only checks the access list, because giving somebody access emails them.
 That live suite also checks the derived `chat_project_id` against what claude.ai really sends, which is the one thing the offline tests cannot prove: there, both sides of the comparison come from this repository's own encoder.
 
 What that established, and what the implementation now relies on:
@@ -87,6 +88,20 @@ Chats (observed 2026-12-24), which the API calls conversations, are listed under
   The answer is `null`, and deleting the same chat again gets the same `null`, so the answer does not say whether there was a chat to delete.
   `delete_chat` therefore looks the chat up again and counts it as deleted once that answers 404.
 
+Sharing (observed 2026-12-24 and 2026-12-28) is a list of accounts under the project, each with a role:
+
+- `/organizations/{organization}/projects/{uuid}/accounts` lists them as a bare array of `{account, role}`, where the account carries a `uuid`, a `full_name`, and an `email_address`.
+  The role is `user` for "Can edit" and `view` for "Can view", which the tools call `edit` and `view`; a role with any other name is shown as it came and never changed, since nothing here could give it back.
+  Whoever created the project is on the list from the start, as a `user`, with the same `uuid` that the project carries under `creator`.
+- The web UI shares a project with `POST .../accounts_bulk`, carrying `{"accounts": [{"email_address": "<address>", "account_uuid": "<uuid>"}], "role": "user"}`, so an address alone is not enough.
+  It takes `view` as well, and answers `null`.
+- `/organizations/{organization}/members_v2?search=<text>` finds the account behind an address, in the same `{data, pagination}` envelope as the projects.
+  Each row says what it is in `type`, and only `member` has been seen.
+  `share_project` searches for nothing less than a whole address, and counts only an exact match of it, whatever else the search returns.
+- Changing or removing access is `PUT .../accounts/{account_uuid}` with `{"role": "view"}`, `user`, or `none`.
+  That request comes from [a public copy of the web UI's API](https://github.com/ZecousJ/Open-Claude-Desktop), and all three roles worked when tried on a throwaway project.
+  It answers with the person's row, and after `none` they are no longer on the list.
+
 Response shapes captured from the real API live in `tests/fixtures/` and are asserted against by `tests/test_fixtures.py`, which stops the in-memory fake drifting away from what claude.ai actually sends.
 
 ## To do
@@ -108,6 +123,8 @@ Response shapes captured from the real API live in `tests/fixtures/` and are ass
   The download path still treats an HTML body as a login page served in place of the file, which nothing observed contradicts.
 - Whether the files listing truncates is unknown.
   It is a bare array like the documents listing, so it cannot say "that is all of them", and `delete_project` now relies on it before an irreversible delete; a project with many uploads is the case to check.
+- What claude.ai answers when an account takes its own access away has not been seen, since that needs a project that somebody else created.
+  If it accepts the change and then no longer shows the access list, `unshare_project` reports the outcome as unknown, and says that the change has most likely worked if the address was your own.
 - The live suite's chat test has not been run yet.
   All three chat tools have run against the real API outside that suite, but moving a chat back where it came from, and moving one that was outside any project, have not been tried.
   Nothing here can start a chat, so the test needs one to work on: start a chat in any project, title it `__claude_projects_mcp_contract_test_chat__`, and run the live suite, which moves the chat to a throwaway project and back and then deletes it.
@@ -160,6 +177,9 @@ Run this way, the server finds the `.env` sitting next to the project by itself;
 | `create_project` | Start a project, optionally private and with instructions |
 | `update_project` | Change name, description, or instructions; untouched fields are left alone |
 | `delete_project` | Remove a project **and everything in it**; every document and uploaded file is backed up first (see Safety) |
+| `list_project_access` | Who a project is shared with by name, and whether each person may view or edit it |
+| `share_project` | Let one person in the organization view or edit a project, or change which; claude.ai emails them (see Safety) |
+| `unshare_project` | Take one person's access to a project away |
 | `list_documents` | Documents and uploaded files in a project, reporting knowledge capacity usage and flagging duplicate file names |
 | `read_document` | One document by uuid or file name |
 | `write_document` | Create, or replace with `overwrite=true` (gated by knowledge capacity) |
@@ -256,6 +276,18 @@ There are two exceptions:
 - A chat that was outside any project has none to go back to, and only the web UI can take it out again, so the result warns about it.
 - In a project of the new version, the kind with a coordinator and threads, Anthropic says ["Moving a chat can't be undone"](https://claude.com/changelog/move-chats-into-projects).
   This server cannot recognize such a project yet ([#115](https://github.com/Attacktive/claude-projects-mcp-server/issues/115)), so the tool tells the model to ask you first rather than refusing.
+
+**`share_project` reaches another person right away.**
+Anthropic says that ["When someone shares a project with you, you'll receive an email notification"](https://support.claude.com/en/articles/9519189-manage-project-visibility-and-sharing), and `unshare_project` takes the access back but not the email.
+So the tool's description tells the model to confirm the person and the access with you first, there is no default access to fall back on, and an address that is not exactly that of one member of the organization sends nothing.
+Somebody with `edit` access can also manage who else has access, not only change what is in the project.
+Both tools read the access list again afterward and report success only if it shows the change.
+Both leave the person who created the project alone, so they change nobody's access when claude.ai does not say who that is.
+Neither can tell which address is yours, though, and once your own access to somebody else's project is lowered or gone, you may need somebody else to give it back.
+Their descriptions therefore tell the model to do that only if you ask for exactly that.
+
+What `list_project_access` shows is not everyone who can see a project: when `is_private` is false the whole organization can, and a group the project is shared with, which Anthropic offers on Enterprise plans, is not listed.
+Nothing here makes a project private or visible to the organization after it was created; the web UI does.
 
 **The backup directory is not an undo feature.**
 It captures only what *this tool* overwrites, it lives on one machine, and it knows nothing about edits made by teammates in the web UI.

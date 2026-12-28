@@ -12,6 +12,7 @@ The files-listing rows were captured the browser way too: the two PDFs on 2026-0
 The upload response was captured the same way on 2026-09-26, from adding a second PNG to that project.
 The chats page dates from 2026-12-24.
 Its row is the body the web UI sends when it deletes a chat, which is the whole row, with the `settings` block emptied since nothing parses it; `moved_to_project` was added because a read-only look at the real listing showed it, null on every row.
+The two sharing fixtures come from read-only looks on 2026-12-24 as well, at who has access to one shared project and at a member search that found one person, with every string replaced but the roles, the seat tier, and the row type.
 
 Refreshing the shapes means writing a small probe again: `client.py` is the complete map of the endpoints and payloads it would need, and every leaf string must be replaced before saving, as above.
 
@@ -23,7 +24,7 @@ from pathlib import Path
 
 import pytest
 
-from claude_projects_mcp.models import Chat, Document, KnowledgeStats, Organization, Project, ScheduledTask, UploadedFile
+from claude_projects_mcp.models import Access, Chat, Document, KnowledgeStats, Organization, Person, Project, ScheduledTask, UploadedFile
 
 from .fake_transport import FakeClaudeProjectsApi
 
@@ -160,6 +161,18 @@ class TestRealResponsesParse:
 		assert chats and all(chat.uuid and chat.project_uuid and chat.updated_at for chat in chats)
 		assert has_more is False, "the captured page was the last one"
 
+	def test_project_accounts(self):
+		[access] = Access.parse_list(load("project_accounts"))
+
+		assert access.person.uuid and access.person.email_address
+		assert access.level == "edit"
+
+	def test_members_page(self):
+		[person], has_more = Person.parse_page(load("members_v2"))
+
+		assert person is not None and person.uuid and person.email_address
+		assert has_more is False, "the search found the one person it was for"
+
 	def test_kb_stats(self):
 		stats = KnowledgeStats.parse(load("kb_stats"))
 		assert stats.size == 3229
@@ -265,6 +278,34 @@ class TestFakeMatchesReality:
 		assert set(chat) <= CHAT_FIELDS
 		assert keys_of(chat["chat_messages"]) <= CHAT_MESSAGE_FIELDS, "messages"
 
+	def test_project_access_fields_exist_upstream(self, api):
+		api.roles["project-1"] = {api.add_member("organization-1", "Ada", "ada@example.com"): "user"}
+		listing = api.request("GET", "/organizations/organization-1/projects/project-1/accounts")
+
+		assert keys_of(listing) <= keys_of(load("project_accounts")), "rows"
+		assert set(listing[0]["account"]) <= set(load("project_accounts")[0]["account"]), "account"
+
+	def test_a_change_of_access_is_answered_the_way_upstream_answers_it(self, api):
+		"""Sharing with somebody new is answered with `null`, and changing or removing their access with their row (observed 2026-12-28)."""
+		ada = api.add_member("organization-1", "Ada", "ada@example.com")
+		accounts = "/organizations/organization-1/projects/project-1/accounts"
+
+		assert api.request("POST", f"{accounts}_bulk", json_body={"accounts": [{"email_address": "ada@example.com", "account_uuid": ada}], "role": "view"}) is None
+
+		for role in ("user", "none"):
+			answer = api.request("PUT", f"{accounts}/{ada}", json_body={"role": role})
+			assert set(answer) <= set(load("project_accounts")[0])
+
+	def test_member_fields_exist_upstream(self, api):
+		api.add_member("organization-1", "Ada", "ada@example.com")
+		page = api.request("GET", "/organizations/organization-1/members_v2?search=ada&limit=10&offset=0")
+		[row], [captured] = page["data"], load("members_v2")["data"]
+
+		assert set(page["pagination"]) <= set(load("members_v2")["pagination"]), "pagination"
+		assert set(row) <= set(captured), "rows"
+		assert set(row["member"]) <= set(captured["member"]), "member"
+		assert set(row["member"]["account"]) <= set(captured["member"]["account"]), "account"
+
 	def test_a_chats_messages_are_linked_the_way_upstream_links_them(self, api):
 		"""Both chats saved from the real API on 2026-12-24 held a question and its answer, linked like this, and `delete_chat` trusts a copy only while the links hold.
 
@@ -289,12 +330,12 @@ class TestObservedContract:
 	"""Facts the spike established, which the implementation relies on."""
 
 	def test_listings_are_bare_arrays_with_no_pagination_envelope(self):
-		"""Projects and chats are the exceptions, and the only listings that can report truncation."""
-		for name in ("organizations", "documents_list", "files_list"):
+		"""Projects, chats, and an organization's members are the exceptions, and the only listings that can report truncation."""
+		for name in ("organizations", "documents_list", "files_list", "project_accounts"):
 			assert isinstance(load(name), list), f"{name} gained an envelope; models.py must handle it"
 
-	@pytest.mark.parametrize("name", ["projects_v2", "conversations_v2"])
-	def test_the_projects_and_chats_listings_are_paginated(self, name):
+	@pytest.mark.parametrize("name", ["projects_v2", "conversations_v2", "members_v2"])
+	def test_the_other_listings_are_paginated(self, name):
 		page = load(name)
 
 		assert isinstance(page, dict) and isinstance(page["data"], list)
@@ -317,12 +358,18 @@ class TestObservedContract:
 	def test_the_fields_the_code_requires_are_present(self):
 		assert {"uuid"} <= keys_of(load("organizations"))
 		assert {"uuid"} <= keys_of(load("projects_v2")["data"])
+		assert {"uuid", "creator"} <= keys_of(load("project_detail"))
+		assert {"uuid"} <= set(load("project_detail")["creator"])
 		assert {"uuid", "file_name"} <= keys_of(load("documents_list"))
 		assert {"uuid", "file_name", "content"} <= keys_of(load("document_detail"))
 		assert {"uuid", "file_uuid", "file_name", "size_bytes"} <= keys_of(load("files_list"))
 		assert {"document_asset"} <= keys_of(uploads_of_kind("document"))
 		assert {"uuid", "file_uuid", "file_name", "file_kind"} <= keys_of(load("upload_response"))
 		assert {"uuid", "name", "project_uuid", "updated_at"} <= keys_of(load("conversations_v2")["data"])
+		assert {"role", "account"} <= keys_of(load("project_accounts"))
+		assert {"uuid", "full_name", "email_address"} <= set(load("project_accounts")[0]["account"])
+		assert {"type", "member"} <= keys_of(load("members_v2")["data"])
+		assert {"uuid", "full_name", "email_address"} <= set(load("members_v2")["data"][0]["member"]["account"])
 
 	def test_an_upload_carries_no_token_count(self):
 		"""Why the knowledge-size shortfall cannot be attributed upload by upload: the listing knows pages and bytes, never tokens."""

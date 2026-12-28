@@ -6,13 +6,12 @@ A move and a delete are both judged by where the chat is afterward, because a re
 import json
 import operator
 from collections.abc import Callable
-from typing import Any
 
 import pytest
 
 from claude_projects_mcp.errors import ApiError, AuthExpiredError, BackupError, NotFoundError
 
-from .conftest import ORGANIZATION, PROJECT
+from .conftest import ORGANIZATION, PROJECT, fail_the_read_after, ignore, intercept, lose_the_reply_to
 
 ELSEWHERE = "project-2"
 OTHER_ORGANIZATION = "organization-2"
@@ -22,19 +21,6 @@ ABSENT = "99999999-0000-4000-8000-000000000000"
 @pytest.fixture(autouse=True)
 def a_second_project(api):
 	api.add_project(ORGANIZATION, ELSEWHERE, name="Elsewhere")
-
-
-def intercept(api, method: str, react: Callable[[Callable[[], Any]], Any]) -> None:
-	"""Answer every `method` request with `react`, which is handed the means to carry the request out, and may choose not to."""
-	send = api.request
-
-	def request(sent, path, **arguments):
-		if sent != method:
-			return send(sent, path, **arguments)
-
-		return react(lambda: send(sent, path, **arguments))
-
-	api.request = request
 
 
 def alter_the_chat(api, alter: Callable[[dict], object]) -> None:
@@ -49,29 +35,6 @@ def alter_the_chat(api, alter: Callable[[dict], object]) -> None:
 		return answer
 
 	api.request = request
-
-
-def ignore(api, method: str) -> None:
-	"""Accept the request and do nothing, which is what a write that silently failed looks like."""
-	intercept(api, method, lambda carry_out: None)
-
-
-def fail_the_read_after(api, method: str) -> None:
-	def react(carry_out):
-		carry_out()
-		api.fail_once("GET", "/chat_conversations/", ApiError("claude.ai returned HTTP 500.", status=500))
-
-	intercept(api, method, react)
-
-
-def lose_the_reply_to(api, method: str) -> None:
-	"""Carry the request out, then fail as a timeout would, which says nothing about whether it was carried out."""
-
-	def react(carry_out):
-		carry_out()
-		raise ApiError("Could not reach claude.ai: timed out.", status=0)
-
-	intercept(api, method, react)
 
 
 class TestListing:
@@ -184,7 +147,7 @@ class TestMoving:
 	def test_a_move_that_cannot_be_checked_still_says_where_the_chat_was(self, api, client):
 		"""The chat has moved by then, so this error is the only place left that knows its old project."""
 		chat_id = api.add_chat(ORGANIZATION, project_uuid=PROJECT)
-		fail_the_read_after(api, "POST")
+		fail_the_read_after(api, "POST", "/chat_conversations/")
 
 		with pytest.raises(ApiError) as exception_info:
 			client.move_chat(chat_id, ELSEWHERE)
@@ -418,7 +381,7 @@ class TestDeleting:
 
 	def test_a_delete_that_cannot_be_checked_says_so(self, api, client):
 		chat, _ = client.export_chat(api.add_chat(ORGANIZATION))
-		fail_the_read_after(api, "DELETE")
+		fail_the_read_after(api, "DELETE", "/chat_conversations/")
 
 		with pytest.raises(ApiError) as exception_info:
 			client.delete_chat(chat)

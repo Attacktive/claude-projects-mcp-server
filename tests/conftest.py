@@ -1,14 +1,16 @@
 import json
 import os
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from claude_projects_mcp.client import ClaudeProjectsClient
 from claude_projects_mcp.config import Settings
+from claude_projects_mcp.errors import ApiError, ClaudeProjectsError
 
 from .fake_transport import FakeClaudeProjectsApi
 
@@ -49,6 +51,47 @@ async def call(server, tool, **arguments):
 	# `tool` rather than `name`, so a tool taking a `name` argument can still be called.
 	result = await server.call_tool(tool, arguments)
 	return json.loads(result.content[0].text)
+
+
+def intercept(api, method: str, react: Callable[[Callable[[], Any]], Any]) -> None:
+	"""Answer every `method` request with `react`, which is handed the means to carry the request out, and may choose not to."""
+	send = api.request
+
+	def request(sent, path, **arguments):
+		if sent != method:
+			return send(sent, path, **arguments)
+
+		return react(lambda: send(sent, path, **arguments))
+
+	api.request = request
+
+
+def ignore(api, method: str) -> None:
+	"""Accept the request and do nothing, which is what a write that silently failed looks like."""
+	intercept(api, method, lambda carry_out: None)
+
+
+def fail_the_read_after(api, method: str, path_pattern: str, failure: ClaudeProjectsError | None = None) -> None:
+	"""Carry the request out, then fail the read that would show what became of it, with an HTTP 500 unless `failure` says otherwise."""
+	if failure is None:
+		failure = ApiError("claude.ai returned HTTP 500.", status=500)
+
+	def react(carry_out):
+		# Set up first, so that the read fails after a request that was refused as well.
+		api.fail_once("GET", path_pattern, failure)
+		carry_out()
+
+	intercept(api, method, react)
+
+
+def lose_the_reply_to(api, method: str) -> None:
+	"""Carry the request out, then fail as a timeout would, which says nothing about whether it was carried out."""
+
+	def react(carry_out):
+		carry_out()
+		raise ApiError("Could not reach claude.ai: timed out.", status=0)
+
+	intercept(api, method, react)
 
 
 @pytest.fixture

@@ -95,6 +95,12 @@ class TestRead:
 
 		assert listed.instructions == ""
 
+	def test_a_creator_in_an_unknown_shape_does_not_break_the_listing(self, api, client):
+		"""Only the sharing tools need to know who it is, and every tool needs the listing."""
+		api.projects[PROJECT]["creator"] = "account-creator"
+
+		assert [(project.uuid, project.creator_uuid) for project in client.list_projects()] == [(PROJECT, None)]
+
 	def test_an_unknown_project_is_not_found(self, client):
 		with pytest.raises(NotFoundError):
 			client.get_project("project-nope")

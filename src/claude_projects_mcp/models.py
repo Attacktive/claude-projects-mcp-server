@@ -14,6 +14,10 @@ _CHAT_CAPABILITIES = frozenset({"chat", "claude_pro"})
 # What a scheduled task reports as its next run when there is no schedule to run on.
 _NEVER = "0001-01-01"
 
+# What the API calls each level of access to a project.
+ROLES = {"none": "none", "view": "view", "edit": "user"}
+_LEVELS = {role: level for level, role in ROLES.items()}
+
 
 def _require(raw: Any, key: str, kind: str) -> Any:
 	if not isinstance(raw, dict):
@@ -89,6 +93,17 @@ class Organization:
 		return bool(_CHAT_CAPABILITIES & set(self.capabilities))
 
 
+def _creator_uuid(raw: Any) -> str | None:
+	"""Who created a project, or None when claude.ai did not say so in a shape we know.
+
+	Only the sharing tools need it, so a surprise here must not fail the listing that every tool needs.
+	"""
+	if not isinstance(raw, dict):
+		return None
+
+	return raw.get("uuid") or None
+
+
 @dataclass(frozen=True, slots=True)
 class Project:
 	uuid: str
@@ -99,6 +114,7 @@ class Project:
 	created_at: str | None = None
 	updated_at: str | None = None
 	organization_uuid: str | None = None
+	creator_uuid: str | None = None
 
 	@classmethod
 	def parse(cls, raw: Any, organization_uuid: str | None = None) -> Self:
@@ -112,6 +128,7 @@ class Project:
 			created_at=raw.get("created_at"),
 			updated_at=raw.get("updated_at"),
 			organization_uuid=organization_uuid,
+			creator_uuid=_creator_uuid(raw.get("creator")),
 		)
 
 	@classmethod
@@ -124,6 +141,72 @@ class Project:
 		rows, has_more = _open_page(raw, "projects")
 
 		return cls.parse_list(rows, organization_uuid=organization_uuid), has_more
+
+	def was_created_by(self, person: Person) -> bool | None:
+		"""Whether this person created the project, or None when claude.ai did not say who did."""
+		if self.creator_uuid is None:
+			return None
+
+		return person.uuid == self.creator_uuid
+
+
+@dataclass(frozen=True, slots=True)
+class Person:
+	"""Someone in an organization, by their account."""
+
+	uuid: str
+	name: str
+	email_address: str
+
+	@classmethod
+	def parse(cls, raw: Any) -> Self:
+		return cls(
+			uuid=_require(raw, "uuid", "Account"),
+			name=raw.get("full_name") or "",
+			email_address=_require(raw, "email_address", "Account") or "",
+		)
+
+	@classmethod
+	def parse_page(cls, raw: Any) -> tuple[list[Self | None], bool]:
+		"""One page of an organization's members, plus whether more remain.
+
+		Every row says what it is, and only `member` has been seen (2026-12-24), so a row of any other kind comes back as None: left out, it would throw off the count that the next page starts from.
+		"""
+		rows, has_more = _open_page(raw, "members")
+
+		return _parse_list(rows, "members", cls._parse_row), has_more
+
+	@classmethod
+	def _parse_row(cls, raw: Any) -> Self | None:
+		if _require(raw, "type", "Member") != "member":
+			return None
+
+		return cls.parse(_require(_require(raw, "member", "Member"), "account", "Member"))
+
+	def has_address(self, email_address: str) -> bool:
+		"""Whether this is the person's address, whatever its letter case; a blank is nobody's, even when an account comes without one."""
+		return bool(email_address) and self.email_address.casefold() == email_address.casefold()
+
+
+@dataclass(frozen=True, slots=True)
+class Access:
+	"""What one person may do with a project: `view` it, `edit` it, or `none` of that.
+
+	A role with no name here is kept as it came, since calling it either would be a guess.
+	"""
+
+	person: Person
+	level: str
+
+	@classmethod
+	def parse(cls, raw: Any) -> Self:
+		role = _require(raw, "role", "Project access")
+
+		return cls(person=Person.parse(_require(raw, "account", "Project access")), level=_LEVELS.get(role, role))
+
+	@classmethod
+	def parse_list(cls, raw: Any) -> list[Self]:
+		return _parse_list(raw, "project access", cls.parse)
 
 
 @dataclass(frozen=True, slots=True)

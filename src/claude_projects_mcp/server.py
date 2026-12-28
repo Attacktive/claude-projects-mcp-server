@@ -1,4 +1,4 @@
-"""The MCP surface over claude.ai / Claude Cowork projects, their documents, their chats, and their scheduled tasks.
+"""The MCP surface over claude.ai / Claude Cowork projects, who has access to them, their documents, their chats, and their scheduled tasks.
 
 `build_server` is the injection seam.
 It knows nothing about how it will be served, so adding a Streamable HTTP entrypoint later is a new `main`, not a refactor.
@@ -8,6 +8,7 @@ The scheduled-task tools live in `scheduled.py` and are registered at the end of
 
 from importlib import metadata
 from pathlib import Path
+from typing import Literal
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -19,7 +20,7 @@ from .client import ClaudeProjectsClient, ReplaceResult, looks_like_uuid
 from .config import Settings
 from .errors import BackupError, ClaudeProjectsError
 from .filenames import sanitize
-from .models import Chat, Document, KnowledgeStats, Project, UploadedFile
+from .models import Access, Chat, Document, KnowledgeStats, Project, UploadedFile
 from .results import with_warning
 from .scheduled import register as register_scheduled_tools
 from .sync import FileResult, PushOptions, pull, push, summarize
@@ -42,6 +43,9 @@ The API enforces neither, so write_document and push_documents do: a write that 
 allow_search_mode=true accepts the threshold; nothing accepts the maximum.
 
 A project's chats belong to whoever started them, and only this account's own can be reached: list_chats lists them, move_chat moves one to another project in the same organization, and delete_chat deletes one for good, saving its messages locally first.
+
+A project is private, or visible to its whole organization, and either way it can be shared with people by name: list_project_access shows with whom, share_project lets one more person view or edit it, and unshare_project takes that away.
+claude.ai emails a person when a project is shared with them, so confirm who it is and what they may do with the user before calling share_project.
 
 Scheduled tasks run prompts against a project on a cron schedule.
 Those schedules are in UTC, not local time, and pausing a task with enabled=false is nearly always better than deleting it.
@@ -88,6 +92,10 @@ def _assemble(settings: Settings, client: ClaudeProjectsClient) -> MCPServer:
 	_register_create_project(server, client)
 	_register_update_project(server, client)
 	_register_delete_project(server, client, backups)
+
+	_register_list_project_access(server, client)
+	_register_share_project(server, client)
+	_register_unshare_project(server, client)
 
 	_register_list_documents(server, client)
 	_register_read_document(server, client)
@@ -158,7 +166,7 @@ def _register_get_project(server: MCPServer, client: ClaudeProjectsClient) -> No
 def _register_create_project(server: MCPServer, client: ClaudeProjectsClient) -> None:
 	@server.tool(
 		annotations=ToolAnnotations(destructive_hint=False),
-		description="Create a project. organization_id is needed only when the account belongs to several organizations, and the error will name them if so. A private project is visible to you alone; a normal one is visible to the whole organization.",
+		description="Create a project. organization_id is needed only when the account belongs to several organizations, and the error will name them if so. A private project is visible to you alone until you share it; a normal one is visible to the whole organization.",
 	)
 	def create_project(
 		name: str,
@@ -319,6 +327,75 @@ def _upload_dict(upload: UploadedFile) -> dict:
 		"created_at": upload.created_at,
 		"size_bytes": upload.size_bytes,
 		"page_count": upload.page_count,
+	}
+
+
+def _register_list_project_access(server: MCPServer, client: ClaudeProjectsClient) -> None:
+	@server.tool(
+		annotations=ToolAnnotations(read_only_hint=True),
+		description="Show the people a project is shared with by name, and whether each may `view` or `edit` it. If `is_private` is false, everyone else in the organization can see the project too. A group that the project is shared with is not shown.",
+	)
+	def list_project_access(project_id: str) -> dict:
+		with translated():
+			project = client.get_project(project_id)
+			listed = client.list_access(project_id)
+
+		return {
+			"project_id": project_id,
+			"name": project.name,
+			"is_private": project.is_private,
+			"people": [
+				{
+					"name": access.person.name,
+					"email_address": access.person.email_address,
+					"access": access.level,
+					"is_creator": project.was_created_by(access.person),
+				}
+				for access in listed
+			],
+		}
+
+
+def _register_share_project(server: MCPServer, client: ClaudeProjectsClient) -> None:
+	@server.tool(
+		annotations=ToolAnnotations(destructive_hint=True),
+		description="Share a project with one person in its organization, or change what they may do with it. `view` lets them read the project and chat in it; `edit` also lets them change its instructions and knowledge and manage who has access. claude.ai emails the person when a project is shared with them, and that cannot be taken back, so confirm the address and the access with the user first. The address must be exactly that of a member of the organization, or nothing is sent; never try a similar one. Lower the user's own access only if they ask for exactly that, because they may not be able to raise it again. `previous_access` in the result is what they had before, `none` included. Relay any `warning` in the result to the user verbatim.",
+	)
+	def share_project(project_id: str, email_address: str, access: Literal["view", "edit"]) -> dict:
+		with translated():
+			before = client.share_project(client.get_project(project_id), email_address, access)
+
+		warning = None
+		if before.level == access:
+			warning = f"{before.person.email_address} already has `{access}` access to this project, so nothing was sent."
+
+		return with_warning(_access_change_dict(project_id, before, access), warning)
+
+
+def _register_unshare_project(server: MCPServer, client: ClaudeProjectsClient) -> None:
+	@server.tool(
+		annotations=ToolAnnotations(destructive_hint=True),
+		description="Take one person's access to a project away. The address must be exactly that of somebody list_project_access shows, and the person who created the project cannot be removed. Take the user's own access away only if they ask for exactly that, because it can lock them out until somebody else lets them back in. `previous_access` in the result is what share_project would have to give them back, which would email them again. Relay any `warning` in the result to the user verbatim.",
+	)
+	def unshare_project(project_id: str, email_address: str) -> dict:
+		with translated():
+			project = client.get_project(project_id)
+			before = client.unshare_project(project, email_address)
+
+		warning = None
+		if not project.is_private:
+			warning = f"Project {project.name!r} is visible to its whole organization, so {before.person.email_address} can still see it. Only the web UI can make it private."
+
+		return with_warning(_access_change_dict(project_id, before, "none"), warning)
+
+
+def _access_change_dict(project_id: str, before: Access, access: str) -> dict:
+	return {
+		"project_id": project_id,
+		"name": before.person.name,
+		"email_address": before.person.email_address,
+		"access": access,
+		"previous_access": before.level,
 	}
 
 

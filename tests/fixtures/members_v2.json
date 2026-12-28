@@ -1,0 +1,25 @@
+{
+	"data": [
+		{
+			"type": "member",
+			"member": {
+				"account": {
+					"tagged_id": "<str>",
+					"uuid": "<str>",
+					"full_name": "<redacted>",
+					"email_address": "<redacted>"
+				},
+				"role": "user",
+				"created_at": "<str>",
+				"updated_at": "<str>",
+				"seat_tier": "team_tier_1"
+			}
+		}
+	],
+	"pagination": {
+		"total": 1,
+		"limit": 10,
+		"offset": 0,
+		"has_more": false
+	}
+}

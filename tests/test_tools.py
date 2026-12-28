@@ -25,7 +25,7 @@ def server(settings: Settings, client: ClaudeProjectsClient) -> MCPServer:
 
 
 class TestRegistration:
-	async def test_exposes_exactly_the_twenty_tools(self, server):
+	async def test_exposes_exactly_the_twenty_three_tools(self, server):
 		tools = await server.list_tools()
 
 		assert {tool.name for tool in tools} == {
@@ -34,6 +34,9 @@ class TestRegistration:
 			"create_project",
 			"update_project",
 			"delete_project",
+			"list_project_access",
+			"share_project",
+			"unshare_project",
 			"list_documents",
 			"read_document",
 			"write_document",
@@ -93,9 +96,29 @@ class TestRegistration:
 		assert annotations["move_chat"].destructive_hint is True, "a move into a new-version project, or out of no project, cannot be undone from here"
 		assert annotations["delete_chat"].destructive_hint is True
 
+	async def test_the_sharing_tools_are_annotated_by_what_they_do(self, server):
+		annotations = {tool.name: tool.annotations for tool in await server.list_tools()}
+
+		assert annotations["list_project_access"].read_only_hint is True
+		assert annotations["share_project"].destructive_hint is True, "the email that tells the person cannot be taken back"
+		assert annotations["unshare_project"].destructive_hint is True
+
+	async def test_sharing_says_that_it_sends_an_email_and_to_ask_first(self, server):
+		"""The model has only the description to go by, and by the time the result arrives the person has been told."""
+		description = {tool.name: tool.description for tool in await server.list_tools()}["share_project"]
+
+		assert "email" in description and "confirm" in description
+
+	async def test_the_sharing_tools_say_not_to_touch_the_users_own_access_unasked(self, server):
+		"""Nothing here can tell which address is the user's, and what they lose of their own access they may not be able to give back."""
+		descriptions = {tool.name: tool.description for tool in await server.list_tools()}
+
+		assert "the user's own access" in descriptions["share_project"]
+		assert "the user's own access" in descriptions["unshare_project"]
+
 	async def test_every_tool_that_can_warn_asks_for_the_warning_to_be_relayed(self, server):
 		"""The model is the only reader a tool result is guaranteed to have, so the description has to say what to do with a warning."""
-		can_warn = {"delete_project", "delete_document", "list_documents", "read_document", "write_document", "rename_document", "push_documents", "move_chat", "list_scheduled_tasks", "create_scheduled_task", "update_scheduled_task", "delete_scheduled_task"}
+		can_warn = {"delete_project", "delete_document", "list_documents", "read_document", "write_document", "rename_document", "push_documents", "move_chat", "share_project", "unshare_project", "list_scheduled_tasks", "create_scheduled_task", "update_scheduled_task", "delete_scheduled_task"}
 		tools = {tool.name: tool for tool in await server.list_tools()}
 
 		for name in can_warn:

@@ -10,7 +10,7 @@ import pytest
 
 from claude_projects_mcp.client import ClaudeProjectsClient
 from claude_projects_mcp.config import Settings
-from claude_projects_mcp.errors import ApiError, ClaudeProjectsError
+from claude_projects_mcp.errors import ApiError, AuthExpiredError, ClaudeProjectsError, RefusedError
 
 from .fake_transport import FakeClaudeProjectsApi
 
@@ -51,6 +51,20 @@ async def call(server, tool, **arguments):
 	# `tool` rather than `name`, so a tool taking a `name` argument can still be called.
 	result = await server.call_tool(tool, arguments)
 	return json.loads(result.content[0].text)
+
+
+def not_allowed() -> RefusedError:
+	"""What the transport raises when claude.ai turns something down without calling the session key dead."""
+	return RefusedError(
+		"claude.ai refused the request (HTTP 403), so this account may not be allowed to do that. If the response does not say why and other tools are refused as well, the session key may have expired, and a fresh sessionKey cookie from claude.ai would fix that.",
+		status=403,
+		body='{"error": {"message": "You may not do that."}}',
+	)
+
+
+def key_expired() -> AuthExpiredError:
+	"""What the transport raises when claude.ai calls the session key dead."""
+	return AuthExpiredError("claude.ai rejected the session key (HTTP 403). It has probably expired: copy a fresh sessionKey cookie.")
 
 
 def intercept(api, method: str, react: Callable[[Callable[[], Any]], Any]) -> None:

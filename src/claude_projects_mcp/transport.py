@@ -1,6 +1,6 @@
 """HTTP to claude.ai, and where every error status becomes a typed error.
 
-Everything above this module deals in typed errors and parsed JSON; the one status read above it is `ApiError.status`, which the client checks for a 400 answering a scheduled-task write that sent a cron expression, whichever part of the payload the API rejected.
+Everything above this module deals in typed errors and parsed JSON; the one status read above it is `ApiError.status`, which the client checks for a 400 answering a scheduled-task write that sent a cron expression, whichever part of the payload the API rejected, and to tell a write that was refused from one that may have landed.
 That boundary is what keeps the claude.ai-specific auth swappable if an official API ever arrives.
 """
 
@@ -20,6 +20,7 @@ from .errors import (
 	CloudflareBlockedError,
 	NotFoundError,
 	RateLimitedError,
+	RefusedError,
 )
 
 # The subset of curl_cffi's accepted methods this client ever sends.
@@ -41,6 +42,8 @@ _REQUEST_TIMEOUT_SECONDS = 30
 _FILE_TRANSFER_TIMEOUT_SECONDS = (30, 270)
 
 _AUTH_HELP = "claude.ai rejected the session key (HTTP {status}). It has probably expired: copy a fresh sessionKey cookie from claude.ai (DevTools -> Application -> Cookies), update CLAUDE_PROJECTS_SESSION_KEY, and restart the MCP server."
+
+_REFUSED_HELP = "claude.ai refused the request (HTTP 403), so this account may not be allowed to do that. If the response does not say why and other tools are refused as well, the session key may have expired, and a fresh sessionKey cookie from claude.ai would fix that."
 
 _CLOUDFLARE_HELP_COLD = "claude.ai's bot protection answered instead of the API (HTTP {status}, HTML challenge page), twice in a row on a fresh connection. A single challenge on a cold connection is normal and was retried automatically, so a second suggests the impersonated browser fingerprint has aged out — upgrade curl_cffi (`uv lock --upgrade-package curl-cffi && uv sync`). Failing that, wait a few minutes before retrying rather than looping, or the address may be blocked outright. This is not an authentication problem; re-copying the cookie will not help."
 
@@ -93,6 +96,20 @@ def _looks_like_html(body: str, content_type: str) -> bool:
 		return True
 
 	return body.lstrip()[:200].lower().startswith(("<!doctype", "<html"))
+
+
+def _calls_the_session_dead(status: int, body: str) -> bool:
+	"""Whether a refusal is about the session key rather than about what this account may do.
+
+	Both get an HTTP 403, and only the error code in the reply sets a dead session apart; the README says who recorded it.
+	"""
+	if status != 403:
+		return status == 401
+
+	try:
+		return json.loads(body)["error"]["details"]["error_code"] == "account_session_invalid"
+	except ValueError, LookupError, TypeError:
+		return False
 
 
 class CurlCffiTransport:
@@ -217,7 +234,7 @@ class CurlCffiTransport:
 
 	def _raise_for_challenge(self, response: Any) -> None:
 		# An HTML body on a 401/403 is a challenge page: Cloudflare answered instead of the API.
-		# A JSON body means the API answered, so it is about the credential.
+		# A JSON body means the API answered, so it is about the credential or about what the account may do.
 		status = response.status_code
 		if status not in (401, 403):
 			return
@@ -233,8 +250,15 @@ class CurlCffiTransport:
 
 	def _raise_for_error(self, response: Any) -> None:
 		status = response.status_code
-		if status in (401, 403):
+		if status < 400:
+			return
+
+		body = response.text or ""
+		if _calls_the_session_dead(status, body):
 			raise AuthExpiredError(_AUTH_HELP.format(status=status))
+
+		if status == 403:
+			raise RefusedError(_REFUSED_HELP, status=status, body=self._safe(body))
 
 		if status == 404:
 			raise NotFoundError(f"Not found (HTTP 404): {response.url}")
@@ -245,8 +269,7 @@ class CurlCffiTransport:
 				retry_after=_parse_retry_after(response.headers.get("retry-after")),
 			)
 
-		if status >= 400:
-			raise ApiError(f"claude.ai returned HTTP {status}.", status=status, body=self._safe(response.text or ""))
+		raise ApiError(f"claude.ai returned HTTP {status}.", status=status, body=self._safe(body))
 
 	def _decode_json(self, response: Any) -> Any:
 		if not response.text or not response.text.strip():

@@ -9,9 +9,9 @@ from collections.abc import Callable
 
 import pytest
 
-from claude_projects_mcp.errors import ApiError, AuthExpiredError, BackupError, NotFoundError
+from claude_projects_mcp.errors import ApiError, BackupError, NotFoundError
 
-from .conftest import ORGANIZATION, PROJECT, fail_the_read_after, ignore, intercept, lose_the_reply_to
+from .conftest import ORGANIZATION, PROJECT, fail_the_read_after, ignore, intercept, key_expired, lose_the_reply_to, not_allowed
 
 ELSEWHERE = "project-2"
 OTHER_ORGANIZATION = "organization-2"
@@ -189,16 +189,18 @@ class TestMoving:
 		assert f"still in project {PROJECT}" in str(exception_info.value)
 		assert "this project is full" in str(exception_info.value)
 
-	def test_a_move_refused_the_way_an_expired_key_is_does_not_ask_for_a_fresh_key(self, api, client):
+	@pytest.mark.parametrize("refusal", [pytest.param(key_expired(), id="dead key"), pytest.param(not_allowed(), id="403")])
+	def test_a_refused_move_does_not_ask_for_a_fresh_key(self, api, client, refusal):
 		"""The key has just read the chat, so replacing it would change nothing."""
 		chat_id = api.add_chat(ORGANIZATION, project_uuid=PROJECT)
-		api.fail_once("POST", "/move_many$", AuthExpiredError("claude.ai rejected the session key (HTTP 403). Copy a fresh sessionKey cookie."))
+		api.fail_once("POST", "/move_many$", refusal)
 
 		with pytest.raises(ApiError) as exception_info:
 			client.move_chat(chat_id, ELSEWHERE)
 
 		assert f"still in project {PROJECT}" in str(exception_info.value)
 		assert "fresh" not in str(exception_info.value)
+		assert "expired" not in str(exception_info.value)
 		assert "may not be allowed" in str(exception_info.value)
 
 	def test_a_refused_move_that_cannot_be_checked_says_that_too(self, api, client):

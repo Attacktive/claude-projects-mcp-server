@@ -8,7 +8,7 @@ import pytest
 from claude_projects_mcp.errors import ApiError, AuthExpiredError, CreatorAccessError, NotFoundError
 from claude_projects_mcp.models import Access, Person
 
-from .conftest import ORGANIZATION, PROJECT, fail_the_read_after, ignore, intercept, lose_the_reply_to
+from .conftest import ORGANIZATION, PROJECT, fail_the_read_after, ignore, intercept, key_expired, lose_the_reply_to, not_allowed
 
 ADA = "ada@example.com"
 ACCOUNTS = f"/organizations/{ORGANIZATION}/projects/{PROJECT}/accounts"
@@ -25,7 +25,7 @@ by_either_tool = pytest.mark.parametrize(
 by_either_refusal = pytest.mark.parametrize(
 	"refusal",
 	[
-		pytest.param(AuthExpiredError("claude.ai rejected the session key (HTTP 403). It has probably expired."), id="403"),
+		pytest.param(not_allowed(), id="403"),
 		pytest.param(NotFoundError("Not found (HTTP 404)"), id="404"),
 	],
 )
@@ -65,16 +65,23 @@ class TestListing:
 			client.list_access("project-nope")
 
 	@by_either_refusal
-	def test_a_refusal_says_how_to_tell_whether_the_session_key_expired(self, api, client, refusal):
-		"""The key has usually just read the project itself, but an expired one is refused with an HTTP 403 as well."""
+	def test_a_refusal_says_what_was_refused_and_what_claude_ai_answered(self, api, client, refusal):
+		"""Sharing reads the list before it changes anything, so on its own a refusal would not say which of the two it was about."""
 		api.fail_once("GET", "/accounts", refusal)
 
 		with pytest.raises(NotFoundError) as exception_info:
 			client.list_access(PROJECT)
 
-		assert "may not be allowed to see that" in str(exception_info.value)
-		assert "If list_projects is refused as well" in str(exception_info.value)
-		assert "probably expired" not in str(exception_info.value)
+		assert f"who has access to project {PROJECT}" in str(exception_info.value)
+		assert "may not be allowed to see" in str(exception_info.value)
+		assert str(refusal) in str(exception_info.value)
+
+	def test_an_expired_key_says_how_to_recover(self, api, client):
+		"""It has nothing to do with what this account may see."""
+		api.fail_once("GET", "/accounts", key_expired())
+
+		with pytest.raises(AuthExpiredError, match="copy a fresh sessionKey"):
+			client.list_access(PROJECT)
 
 
 class TestSharing:
@@ -207,14 +214,15 @@ class TestSharing:
 		assert "own address" not in str(exception_info.value), "an HTTP 500 says nothing about whose access it was"
 
 	def test_a_refusal_does_not_blame_the_session_key(self, api, client, project, ada):
-		"""An account that may only view a project is refused with the status an expired key gets, and a fresh key would not help."""
-		api.fail_once("POST", "/accounts_bulk", AuthExpiredError("claude.ai rejected the session key (HTTP 403). It has probably expired."))
+		"""The key has just read the access list, so it is claude.ai's reason that counts."""
+		api.fail_once("POST", "/accounts_bulk", not_allowed())
 
 		with pytest.raises(ApiError) as exception_info:
 			client.share_project(project, ADA, "view")
 
 		assert "expired" not in str(exception_info.value)
 		assert "may not be allowed" in str(exception_info.value)
+		assert "You may not do that." in str(exception_info.value)
 
 
 class TestUnsharing:
@@ -272,13 +280,15 @@ class TestUnsharing:
 		assert "If me@example.com is this account's own address" in str(exception_info.value)
 		assert "Before this it was `edit`" in str(exception_info.value)
 
-	def test_losing_sight_of_the_list_still_leaves_room_for_a_key_that_expired(self, api, client, project, ada):
-		"""An expired key is refused with an HTTP 403 too, and the address may be anybody's."""
+	def test_a_key_that_expired_after_the_change_is_blamed(self, api, client, project, ada):
+		"""claude.ai says so itself, so whose access it was has nothing to do with it."""
 		api.roles[PROJECT] = {ada: "view"}
-		fail_the_read_after(api, "PUT", "/accounts", AuthExpiredError("claude.ai rejected the session key (HTTP 403). It has probably expired."))
+		fail_the_read_after(api, "PUT", "/accounts", key_expired())
 
-		with pytest.raises(ApiError, match="If list_projects is refused as well, the session key has expired"):
+		with pytest.raises(ApiError, match="copy a fresh sessionKey") as exception_info:
 			client.unshare_project(project, ADA)
+
+		assert "own address" not in str(exception_info.value)
 
 	@by_either_refusal
 	def test_losing_sight_of_the_list_after_a_lost_reply_says_the_same(self, api, client, project, refusal):
@@ -297,7 +307,7 @@ class TestUnsharing:
 	def test_a_key_that_expired_in_between_is_still_blamed(self, api, client, project, ada):
 		"""The change was refused as well here, so nothing suggests that it took effect or that the key still works."""
 		api.roles[PROJECT] = {ada: "view"}
-		expired = AuthExpiredError("claude.ai rejected the session key (HTTP 401). It has probably expired.")
+		expired = key_expired()
 
 		def refuse(carry_out):
 			api.fail_once("GET", "/accounts", expired)
@@ -339,9 +349,9 @@ def test_a_role_nobody_has_seen_yet_is_left_alone(api, client, project, ada, cha
 @by_either_tool
 def test_nothing_is_sent_when_the_access_list_is_refused(api, client, project, ada, change):
 	"""What the person has now is what undoing the change would take."""
-	api.fail_once("GET", "/accounts", AuthExpiredError("claude.ai rejected the session key (HTTP 403). It has probably expired."))
+	api.fail_once("GET", "/accounts", not_allowed())
 
-	with pytest.raises(NotFoundError, match="may not be allowed to see that"):
+	with pytest.raises(NotFoundError, match="may not be allowed to see"):
 		change(client, project, ADA)
 
 	assert writes(api) == []

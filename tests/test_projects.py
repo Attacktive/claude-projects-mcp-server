@@ -7,9 +7,9 @@ Deleting a project takes every document with it, which is why the destructive ha
 import pytest
 
 from claude_projects_mcp.client import ClaudeProjectsClient
-from claude_projects_mcp.errors import ApiError, AuthExpiredError, ConfigError, NotFoundError, RateLimitedError
+from claude_projects_mcp.errors import ApiError, CloudflareBlockedError, ConfigError, NotFoundError, RateLimitedError
 
-from .conftest import ORGANIZATION, PROJECT, fail_the_read_after, ignore, intercept, lose_the_reply_to
+from .conftest import ORGANIZATION, PROJECT, fail_the_read_after, ignore, intercept, key_expired, lose_the_reply_to, not_allowed
 
 
 class TestCreate:
@@ -218,7 +218,9 @@ class TestDelete:
 	@pytest.mark.parametrize(
 		("failure", "deleted"),
 		[
-			pytest.param(AuthExpiredError("claude.ai rejected the session key (HTTP 403)."), False, id="403"),
+			pytest.param(key_expired(), False, id="dead key"),
+			pytest.param(not_allowed(), False, id="403"),
+			pytest.param(CloudflareBlockedError("Cloudflare answered instead of the API (HTTP 403)."), False, id="challenge"),
 			pytest.param(RateLimitedError("claude.ai rate-limited the request (HTTP 429).", retry_after=0), False, id="429"),
 			pytest.param(ApiError("claude.ai returned HTTP 400.", status=400), False, id="400"),
 			pytest.param(ApiError("claude.ai returned HTTP 500.", status=500), True, id="500"),
@@ -246,7 +248,7 @@ class TestDelete:
 
 	def test_a_refused_delete_that_cannot_be_checked_says_that_too(self, api, client):
 		"""It means that the project is most likely still there."""
-		api.fail_once("DELETE", "/projects/", AuthExpiredError("claude.ai rejected the session key (HTTP 403)."))
+		api.fail_once("DELETE", "/projects/", not_allowed())
 		fail_the_read_after(api, "DELETE", "/projects_v2")
 
 		with pytest.raises(ApiError) as exception_info:
@@ -261,14 +263,15 @@ class TestDelete:
 		assert client.delete_project(PROJECT) is True
 
 	def test_a_refused_delete_does_not_blame_the_session_key(self, api, client):
-		"""An account that may not delete a project is refused with the status an expired key gets, and a fresh key would not help."""
-		api.fail_once("DELETE", "/projects/", AuthExpiredError("claude.ai rejected the session key (HTTP 403). It has probably expired."))
+		"""The key has just listed the projects, so it is claude.ai's reason that counts."""
+		api.fail_once("DELETE", "/projects/", not_allowed())
 
 		with pytest.raises(ApiError) as exception_info:
 			client.delete_project(PROJECT)
 
 		assert "expired" not in str(exception_info.value)
 		assert "may not be allowed" in str(exception_info.value)
+		assert "You may not do that." in str(exception_info.value)
 
 
 class TestPagination:

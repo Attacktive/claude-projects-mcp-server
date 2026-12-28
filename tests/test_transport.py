@@ -20,6 +20,7 @@ from claude_projects_mcp.errors import (
 	CloudflareBlockedError,
 	NotFoundError,
 	RateLimitedError,
+	RefusedError,
 )
 from claude_projects_mcp.transport import CurlCffiTransport
 
@@ -223,12 +224,52 @@ def test_401_is_auth_expired_with_recovery_instructions(transport, httpserver):
 	assert "sessionKey" in str(exception_info.value), "should say how to recover"
 
 
-def test_403_with_json_body_is_auth_not_cloudflare(transport, httpserver):
-	"""The API itself answered, so this is a permission problem, not bot protection."""
-	httpserver.expect_request("/api/organizations").respond_with_json({"error": "forbidden"}, status=403)
+def test_a_403_that_calls_the_session_dead_is_auth_expired_with_recovery_instructions(transport, httpserver):
+	"""A dead session gets a 403 rather than a 401, with this error code in the reply."""
+	reply = {"type": "error", "error": {"type": "permission_error", "message": "Invalid authorization", "details": {"error_visibility": "user_facing", "error_code": "account_session_invalid"}}}
+	httpserver.expect_request("/api/organizations").respond_with_json(reply, status=403)
 
-	with pytest.raises(AuthExpiredError):
+	with pytest.raises(AuthExpiredError) as exception_info:
 		transport.request("GET", "/organizations")
+
+	assert "sessionKey" in str(exception_info.value), "should say how to recover"
+
+
+@pytest.mark.parametrize(
+	"reply",
+	[
+		pytest.param('{"type": "error", "error": {"type": "permission_error", "message": "Invalid authorization for organization"}, "code": "permission_denied"}', id="not allowed"),
+		pytest.param('{"error": {"message": "Not here", "details": {"error_code": "region_unavailable"}}}', id="another error code"),
+		pytest.param('{"error": {"message": "No", "details": null}}', id="no details"),
+		pytest.param('{"error": "forbidden"}', id="an error that is not an object"),
+		pytest.param('["forbidden"]', id="a reply that is not an object"),
+		pytest.param("forbidden", id="not JSON"),
+		pytest.param("", id="nothing"),
+	],
+)
+def test_any_other_403_passes_on_what_claude_ai_said(transport, httpserver, reply):
+	"""Replacing a key that works helps nobody, and claude.ai's own reason is the only one there is."""
+	httpserver.expect_request("/api/organizations").respond_with_data(reply, status=403, content_type="application/json")
+
+	with pytest.raises(RefusedError) as exception_info:
+		transport.request("GET", "/organizations")
+
+	assert exception_info.value.status == 403
+	assert reply in str(exception_info.value)
+	assert "copy a fresh" not in str(exception_info.value)
+	assert "If the response does not say why" in str(exception_info.value), "nobody has recorded every reply a dead session can get"
+	assert "fresh sessionKey cookie" in str(exception_info.value)
+	assert "list_projects" not in str(exception_info.value), "it may be the very call that was refused"
+
+
+def test_a_refusal_does_not_repeat_the_session_key(transport, httpserver):
+	httpserver.expect_request("/api/organizations").respond_with_json({"error": {"message": f"no access for {SESSION_KEY}"}}, status=403)
+
+	with pytest.raises(RefusedError) as exception_info:
+		transport.request("GET", "/organizations")
+
+	assert "no access for" in str(exception_info.value)
+	assert SESSION_KEY not in str(exception_info.value)
 
 
 def test_403_with_html_body_is_cloudflare(transport, httpserver):
@@ -265,13 +306,18 @@ def test_429_without_retry_after_leaves_it_none(transport, httpserver):
 	assert exception_info.value.retry_after is None
 
 
-def test_500_is_an_api_error_carrying_the_status(transport, httpserver):
-	httpserver.expect_request("/api/organizations").respond_with_data("boom", status=500)
+@pytest.mark.parametrize("status", [400, 500])
+def test_any_other_error_is_an_api_error_carrying_the_status(transport, httpserver, status):
+	"""A 400 that passed for a success would report a write as done that claude.ai turned down.
+
+	The reply is JSON because one that is not fails as an unreadable success anyway.
+	"""
+	httpserver.expect_request("/api/organizations").respond_with_json({"error": "boom"}, status=status)
 
 	with pytest.raises(ApiError) as exception_info:
 		transport.request("GET", "/organizations")
 
-	assert exception_info.value.status == 500
+	assert exception_info.value.status == status
 	assert "boom" in exception_info.value.body
 	assert "boom" in str(exception_info.value)
 

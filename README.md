@@ -38,6 +38,9 @@ What that established, and what the implementation now relies on:
   On 2026-12-28 a throwaway project, deleted right after a change to its access list, was still listed and still opened almost a minute and a half later; deleting it once more took it off the list within seconds.
   It does not happen every time: in the live suite's run later that day, a new project whose access list had not been touched was off the list at the first try.
   Why that one `DELETE` did nothing is unknown, so `delete_project` lists the projects again and counts a project as deleted only when it is no longer there.
+- An expired session key gets an HTTP 403 rather than a 401 (observed 2026-11-17 and later), and so does a request that claude.ai refuses for another reason.
+  Only the reply tells them apart: other projects have recorded `account_session_invalid` under `error.details.error_code` for a [dead or wrong key](https://github.com/meschoening/MaxPrice-Release/blob/1de273afb5a7ccc61821172ff47c5c186b29acfe/packages/usage-core/src/fake-claude.ts#L115-L127), and [no such code for a missing permission](https://github.com/jpajak/ai-gauge/blob/e0c54c36555f2f45dd5bb6fabf09abbeb70269e6/docs/claude-api-credit-plan.md?plain=1#L245-L255).
+  So a tool asks for a fresh key after a 401 or that code, and reports any other 403 with what claude.ai answered.
 
 Scheduled tasks (observed 2026-08-08) sit at `/organizations/{organization}/cowork/scheduled_tasks` and behave unlike anything else here:
 
@@ -144,7 +147,7 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 Other installation methods (Windows, Homebrew, pip) are in [uv's installation documentation](https://docs.astral.sh/uv/getting-started/installation/).
 
 Get the session key from claude.ai in a browser: DevTools → Application → Cookies → `sessionKey` (starts with `sk-ant-sid02-`, or `sid01-` on older accounts).
-It expires periodically; when a tool reports a 401, copy a fresh one.
+It expires periodically; when a tool says that claude.ai rejected the session key, copy a fresh one.
 
 Put it in an env file anywhere (`.env.example` lists the server settings and live-test options):
 

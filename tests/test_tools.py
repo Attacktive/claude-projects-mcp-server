@@ -14,7 +14,7 @@ from claude_projects_mcp.config import Settings
 from claude_projects_mcp.errors import ApiError, AuthExpiredError, NotFoundError
 from claude_projects_mcp.server import build_server
 
-from .conftest import ORGANIZATION, PROJECT, call, ignore, intercept, locked_out, needs_permission_bits
+from .conftest import ORGANIZATION, PROJECT, call, ignore, intercept, locked_out, needs_permission_bits, not_allowed
 
 pytestmark = pytest.mark.anyio
 
@@ -1035,7 +1035,7 @@ class TestProjectTools:
 
 		def react(carry_out):
 			del api.projects[PROJECT]
-			raise AuthExpiredError("claude.ai rejected the session key (HTTP 403).")
+			raise not_allowed()
 
 		intercept(api, "DELETE", react)
 

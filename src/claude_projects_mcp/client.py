@@ -12,7 +12,7 @@ from typing import Any, Protocol
 from urllib.parse import urlencode
 
 from .capacity import Verdict, admits, candidates, judge, line_of, refusal, tokens_of
-from .errors import AmbiguousDocError, ApiError, AuthExpiredError, BackupError, ClaudeProjectsError, ConcurrentEditError, ConfigError, CreatorAccessError, DocExistsError, KnowledgeFullError, NotFoundError, RateLimitedError, ScheduledTaskCronRequestError
+from .errors import AmbiguousDocError, ApiError, AuthExpiredError, BackupError, ClaudeProjectsError, ConcurrentEditError, ConfigError, CreatorAccessError, DocExistsError, KnowledgeFullError, NotFoundError, RateLimitedError, RefusedError, ScheduledTaskCronRequestError
 from .identifiers import chat_project_id
 from .models import ROLES, Access, Chat, Document, KnowledgeStats, Organization, Person, Project, ScheduledTask, UploadedFile
 from .transport import HttpMethod, Transport
@@ -373,13 +373,13 @@ class ClaudeProjectsClient:
 		"""The people a project is shared with by name, and what each may do.
 
 		An account may be allowed to open a project and not to see this.
-		What claude.ai answers then has not been seen, but an expired session key gets an HTTP 403 (observed 2026-11-17 and later), so a refusal does not say which of the two it was.
+		What claude.ai answers then has not been seen, so an HTTP 403 and an HTTP 404 both count.
 		"""
 		path = self._access_path(project_id)
 		try:
 			raw = self._request("GET", path)
-		except (AuthExpiredError, NotFoundError) as exception:
-			raise NotFoundError(f"claude.ai refused to show who has access to project {project_id} (HTTP 401, 403, or 404). This account may not be allowed to see that. If list_projects is refused as well, the session key has expired.") from exception
+		except (RefusedError, NotFoundError) as exception:
+			raise NotFoundError(f"claude.ai did not show who has access to project {project_id}, which this account may not be allowed to see. {exception}") from exception
 
 		return Access.parse_list(raw)
 
@@ -1252,6 +1252,10 @@ def _reason(reply: Any, failure: ClaudeProjectsError | None, read_again: str, ne
 	if isinstance(failure, AuthExpiredError):
 		# Its own message asks for a fresh session key, which would change nothing here.
 		return f"claude.ai refused the request (HTTP 401 or 403). The session key still works, since it has just read {read_again}, so this account may not be allowed to do that."
+
+	if isinstance(failure, RefusedError):
+		# Its own message leaves room for an expired session key, and this one has just worked.
+		return f"claude.ai refused the request (HTTP 403), so this account may not be allowed to do that. It answered {failure.body!r}."
 
 	if failure is not None:
 		return str(failure)

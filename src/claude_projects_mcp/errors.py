@@ -58,6 +58,10 @@ class ApiError(ClaudeProjectsError):
 		self.body = body
 
 
+class RefusedError(ApiError):
+	"""claude.ai answered with an HTTP 403 that does not say the session key is dead, as it may for something this account is not allowed to do."""
+
+
 class ScheduledTaskCronRequestError(ApiError):
 	"""A scheduled-task write containing a cron expression returned HTTP 400."""
 
